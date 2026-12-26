@@ -107,6 +107,10 @@ void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream);
 /// x[i] *= sigmoid(g[i]).
 void mul_sigmoid(const float* g, float* x, int n, void* stream);
 
+/// Decode only. Same math as the separate activation and native Q8_1 conversion.
+/// n counts all values and must be divisible by the warp size.
+void activate_q8_1(const float* g, const float* x, int n, bool swiglu, void* dst, void* stream);
+
 /// Fused x[r][c] * sigmoid(g[r][c]) quantized directly into prefill::q8's activation planes [rows][cols]
 /// (bitwise identical to mul_sigmoid followed by prefill::q8::quantize; cols a multiple of 64).
 void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, void* act, void* stream);

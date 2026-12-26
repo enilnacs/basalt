@@ -2,6 +2,7 @@
 // Hy4-flash.
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
@@ -37,6 +38,20 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 }
 
 __device__ __forceinline__ float sigmoidf(float v) { return 1.f / (1.f + expf(-v)); }
+
+// Keep the precise activation and only use the native quantizer's fast-math
+// operations after the FP32 result has been rounded. One warp writes one block.
+template<bool Swiglu>
+__global__ void activate_q8_1_kernel(const float* g, const float* x, int n, bk::Q81Fm* dst) {
+    bk::pdl_launch_dependents();
+    bk::pdl_wait();
+    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (i >= n) return;
+    const float gv = g[i], xv = x[i];
+    const float v = Swiglu ? __fmul_rn(gv / (1.f + expf(-gv)), xv)
+                           : __fmul_rn(xv, sigmoidf(gv));
+    bk::q8_1_store_fm(v, dst, i / 32, i & 31);
+}
 
 __global__ void mul_sigmoid_kernel(const float* __restrict__ g, float* __restrict__ x, int n) {
     bk::pdl_launch_dependents();
@@ -323,6 +338,15 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
 }
 
 }  // namespace
+
+void activate_q8_1(const float* g, const float* x, int n, bool swiglu, void* dst, void* stream) {
+    if (n <= 0) return;
+    if ((n & 31) || (uintptr_t(dst) & 3u)) throw std::invalid_argument("activate_q8_1: alignment or length");
+    const auto fn = swiglu ? activate_q8_1_kernel<true> : activate_q8_1_kernel<false>;
+    bk::launch_pdl(fn, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
+                   g, x, n, static_cast<bk::Q81Fm*>(dst));
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
 
 void mul_sigmoid(const float* g, float* x, int n, void* stream) {
     if (n <= 0) return;

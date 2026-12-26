@@ -44,6 +44,9 @@ bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
                 mmq::swiglu_clamped_quantize(gate, up, mmq_xq_, wdn->type, n, g_.n_ff, 0.0f, stream_, nullptr,
                                              /*exact_exp=*/true);
                 gemm_mmq_q8(wdn, mmq_xq_, mlp_, g_.n_ff, E, n);
+            } else if (n <= kMaxWindow && !diag(l) && wdn->q8_planes) {
+                activate_q8_1(gate, up, n * g_.n_ff, true, q8_, stream_);
+                q8p_mmvq(wdn, q8_, mlp_, g_.n_ff, E, n);
             } else {
                 bk::swiglu_scaled(gate, up, nullptr, nullptr, h_, n, g_.n_ff, g_.n_ff, stream_);
                 gemm(wdn, h_, mlp_, g_.n_ff, E, n);
@@ -242,6 +245,9 @@ void Session::moe_head(int l, int R, bool prompt) {
                                          wsdn->type, nb, g_.n_ff_exp, 0.0f, stream_, nullptr, /*exact_exp=*/true);
             gemm_mmq_q8(wsdn, mmq_xq_, sh_ + (size_t) r0 * E, g_.n_ff_exp, E, nb);
         }
+    } else if (R <= kMaxWindow && !diag(l) && wsdn->q8_planes) {
+        activate_q8_1(sg, su, R * g_.n_ff_exp, true, q8_, stream_);
+        q8p_mmvq(wsdn, q8_, sh_, g_.n_ff_exp, E, R);
     } else {
         bk::swiglu_scaled(sg, su, nullptr, nullptr, h_, R, g_.n_ff_exp, g_.n_ff_exp, stream_);
         gemm(wsdn, h_, sh_, g_.n_ff_exp, E, R);

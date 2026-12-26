@@ -563,6 +563,50 @@ void test_read_ahead() {
     cudaStreamDestroy(st);
 }
 
+void test_q8_activations() {
+    cudaStream_t st = nullptr;
+    if (cudaStreamCreate(&st) != cudaSuccess) {
+        ++failures;
+        return;
+    }
+    for (int k : {1536, 8192, 13824, 16384}) {
+        const int cap = k * 8;
+        auto g = randn(cap, 4.f), x = randn(cap, 3.f);
+        std::fill_n(x.begin(), 32, 0.f);
+        for (int i = 32; i < 64; ++i) g[i] = (i & 1) ? 120.f : -120.f;
+        float *dg = dev(g), *dx = dev(x), *tmp = devf(cap);
+        const std::vector<uint8_t> seed(bk::native_q8_1_bytes(k, 8) + 16, 0xa5);
+        auto *ref = dev(seed), *out = dev(seed);
+        for (int r = 1; r <= 8; ++r) {
+            for (bool sw : {false, true}) {
+                const size_t bytes = bk::native_q8_1_bytes(k, r);
+                cudaMemsetAsync(ref, 0xa5, bytes + 16, st);
+                cudaMemsetAsync(out, 0x5a, bytes + 16, st);
+                if (sw) {
+                    bk::swiglu_scaled(dg, dx, nullptr, nullptr, tmp, r, k, k, st);
+                } else {
+                    cudaMemcpyAsync(tmp, dx, (size_t) k * r * sizeof(float), cudaMemcpyDeviceToDevice, st);
+                    mul_sigmoid(dg, tmp, k * r, st);
+                }
+                bk::native_quantize_q8_1(tmp, ref, k, r, st);
+                activate_q8_1(dg, dx, k * r, sw, out, st);
+                const bool ok = cudaStreamSynchronize(st) == cudaSuccess && host(ref, bytes) == host(out, bytes) &&
+                                host(out + bytes, 16) == std::vector<uint8_t>(16, 0x5a);
+                if (!ok) {
+                    std::printf("FAIL Q8_1 activation k=%d rows=%d swiglu=%d\n", k, r, int(sw));
+                    ++failures;
+                }
+            }
+        }
+        cudaFree(dg);
+        cudaFree(dx);
+        cudaFree(tmp);
+        cudaFree(ref);
+        cudaFree(out);
+    }
+    cudaStreamDestroy(st);
+}
+
 }  // namespace
 
 int main() {
@@ -602,6 +646,7 @@ int main() {
     test_read_ahead();
     bench_hc_plain();
     bench_mla();
+    test_q8_activations();
     std::printf(failures ? "FAILED\n" : "all ok\n");
     return failures ? 1 : 0;
 }

@@ -278,6 +278,9 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         mul_sigmoid_q8_planes(gate_, vout_, R, H * g_.v_dim, mmq_xq_, stream_);
         q8::gemm(static_cast<const int8_t*>(wout->ptr), q8_sc_get(wout, H * g_.v_dim, E),
                  E, H * g_.v_dim, mmq_xq_, R, attn_raw_, E, q8::Epilogue::Store, stream_);
+    } else if (R <= kMaxWindow && !diag(l) && wout->q8_planes) {
+        activate_q8_1(gate_, vout_, R * H * g_.v_dim, false, q8_, stream_);
+        q8p_mmvq(wout, q8_, attn_raw_, H * g_.v_dim, E, R);
     } else {
         mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
         if (diag(l)) dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
@@ -302,8 +305,17 @@ void Session::indexer(int l, int64_t pos0, int R, bool selecting, const std::vec
     a.sec_w = kMropeW;
     gemm_n(T(l, "indexer.attn_k.weight"), ik_, D, R);
     bk::rms_norm_rows(ik_, F(l, "indexer.k_norm.weight"), ikn_, R, D, g_.rms_eps, stream_);
-    gemm(T(l, "indexer_compressor_value.weight"), ikn_, ivt_, D, D, R);
-    gemm(T(l, "indexer_compressor_gate.weight"), ikn_, igt_, D, D, R);
+    const auto* wv = T(l, "indexer_compressor_value.weight");
+    const auto* wg = T(l, "indexer_compressor_gate.weight");
+    if (R <= kMaxWindow && !wv->q8_planes && !wg->q8_planes) {
+        // Both projections read exactly the same normalized key.
+        bk::native_quantize_q8_1(ikn_, q8_, D, R, stream_);
+        bk::native_mmvq(wv->type, wv->ptr, q8_, ivt_, D, D, R, stream_);
+        bk::native_mmvq(wg->type, wg->ptr, q8_, igt_, D, D, R, stream_);
+    } else {
+        gemm(wv, ikn_, ivt_, D, D, R);
+        gemm(wg, ikn_, igt_, D, D, R);
+    }
     // each segment's rows into its ring of the last positions, at cell pos % kRawRing (one wrap at most), and the pooled keys
     // of the groups whose last position is among them; a prompt step's rows kSwaStep at a time (the ring's room)
     each_seg(pos0, R, [&](const Seg& sg) {

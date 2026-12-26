@@ -173,6 +173,48 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited 
     return bad;
 }
 
+// A single nonzero activation isolates each nibble at the end of each 8-byte group.
+// Cross all packed nibble pairs with all raw scale bytes, including the ignored high bit.
+int check_vbmi_decode() {
+    constexpr int n = 64, rows = 256, T = 8;
+    const size_t stride = ggml_row_size(GGML_TYPE_NVFP4, n);
+    const auto quant = ggml_get_type_traits_cpu_avx512(GGML_TYPE_Q8_0)->from_float;
+    const auto dot = ggml_get_type_traits_cpu_avx512(GGML_TYPE_NVFP4)->vec_dot;
+    std::vector<uint8_t> weights(rows * stride);
+    std::vector<std::vector<uint8_t>> packed(T, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, n)));
+    float got[T][rows];
+    const void* act[T];
+    float* out[T];
+    for (int t = 0; t < T; ++t) {
+        float x[n]{};
+        x[8 * t + 7] = (t & 1) ? -1.f : 1.f;
+        quant(x, packed[t].data(), n);
+        act[t] = packed[t].data();
+        out[t] = got[t];
+    }
+    for (int pair = 0; pair < 256; ++pair) {
+        for (int r = 0; r < rows; ++r) {
+            uint8_t* w = weights.data() + r * stride;
+            for (int g = 0; g < 4; ++g) {
+                w[g] = (uint8_t) (r + 31 * g);
+                w[4 + 8 * g + 7] = (uint8_t) pair;
+            }
+        }
+        cpu::nvfp4_512_down_rows(weights.data(), stride, n, 1.f, act, T, out, 0, rows);
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < rows; ++r) {
+                float want = 0.f;
+                dot(n, &want, 0, weights.data() + r * stride, 0, act[t], 0, 1);
+                if (std::memcmp(&want, &got[t][r], sizeof(float))) {
+                    std::printf("NVFP4 VBMI decode pair=%d row=%d lane=%d: FAIL\n", pair, r, 8 * t + 7);
+                    return 1;
+                }
+            }
+    }
+    std::printf("NVFP4 VBMI all packed nibble pairs and scale bytes: PASS\n");
+    return 0;
+}
+
 // Zero inputs and quantizer-produced activation extremes (-127..+127) against extreme NVFP4 nibbles (0x7 = +6, 0xF = -6).
 int check_extremes(Mode mode) {
     constexpr int n = 128, rows = 9, T = 8;
@@ -299,6 +341,9 @@ int main() {
         bad += check(64, 7, false, false, m);
         bad += check(64, 65, true, true, m);
         bad += check(64, 65, false, true, m);
+        // Hy4-flash routes in a square latent space and clamps the gate and up before SwiGLU.
+        bad += check(1536, 1536, true, false, m, true);
+        bad += check(1536, 1536, false, false, m);
         bad += check(2560, 640, true, false, m);
         bad += check(640, 2560, false, false, m);
         bad += check(5120, 24, true, false, m, true);   // the DeepSeek geometry with its SwiGLU limit
@@ -309,6 +354,7 @@ int main() {
         bad += check(512, 130, false, false, m);
         bad += check_extremes(m);
     }
+    if (cpu::cpu_avx512_ok()) bad += check_vbmi_decode();
     bad += check_native_softcap(GGML_TYPE_Q8_0);
     bad += check_native_softcap(GGML_TYPE_NVFP4);
     return bad ? 1 : 0;

@@ -15,26 +15,21 @@
 #include <immintrin.h>
 
 #include <cmath>
-#include <bit>
 #include <cstring>
 
 namespace basalt::kernels::cpu {
 namespace {
 
-// UE4M3 scale as ggml's dot decodes it (nvfp4_scale in ggml_cpu_dots.c), one entry per 7-bit code.  Built at compile
-// time: this file is compiled for AVX-512, and a static constructor here would run before the CPU is checked.
+// Bits 14..7 of ggml's UE4M3 scale in binary16. The sign and low seven bits are always zero,
+// even for UE4M3 subnormals. Normals need just a bias change from 8 to 15. Code 127 maps to
+// zero. VBMI indexes the two halves with the low seven bits, ignoring the packed high bit.
 struct ScaleLut {
-    float v[128];
-    constexpr ScaleLut() : v{} {
-        for (uint32_t x = 0; x < 128; ++x) {
-            const uint32_t e = x >> 3, m = x & 7;
-            if (x == 0 || x == 0x7F) v[x] = 0.0f;
-            else if (e == 0) v[x] = (float) m * (1.0f / 1024.0f);
-            else v[x] = std::bit_cast<float>((uint32_t) (((e + 119) << 23) | (m << 20)));
-        }
+    uint8_t v[128];
+    constexpr ScaleLut() : v{0, 40, 48, 52, 56, 58, 60, 62} {   // (0..7) / 1024
+        for (int x = 8; x < 127; ++x) v[x] = (uint8_t) (x + (15 - 8) * 8);
     }
 };
-constexpr ScaleLut kLut{};
+alignas(64) constexpr ScaleLut kLut{};
 
 // Magnitude lookup matching |kvalues_fp4[i]| so aw decodes directly from 4-bit codes without vpabsb.
 static constexpr int8_t kabs_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
@@ -57,21 +52,22 @@ TokBlk* tok_buf() {
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 
-// One decoded weight block: |w| bytes, the 64-lane negative-weight mask (codes 9..15, matching sign(kvalues_fp4)),
-// and the 16-lane fp32 scale (sub-block s on lanes 4s..4s+3).
-inline void decode(const block_nvfp4* x, const __m512i abs_vals, const __m256i m4b, const __m512i eight,
-                   const __m512i lane, __m512i& aw, __mmask64& sm, __m512& ws) {
+// Each 8-byte group stores eight low and eight high nibbles. Duplicate the
+// group and shift only odd qwords. vpermb indexes a repeated 16-byte table,
+// so the high four bits need no masking. Code 8 may negate its activation since
+// that product is zero. cpu_avx512_ok() already requires VBMI and F16C.
+inline void decode(const block_nvfp4* x, const __m512i abs_vals, __m512i& aw, __mmask64& sm, __m512& ws) {
     const __m256i q = _mm256_loadu_si256((const __m256i*) x->qs);
-    const __m256i lo = _mm256_and_si256(q, m4b);
-    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
-    const __m512i c02_13 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_unpacklo_epi64(lo, hi)),
-                                              _mm256_unpackhi_epi64(lo, hi), 1);
-    const __m512i codes = _mm512_shuffle_i64x2(c02_13, c02_13, _MM_SHUFFLE(3, 1, 2, 0));
-    aw = _mm512_shuffle_epi8(abs_vals, codes);
-    sm = _mm512_cmpgt_epu8_mask(codes, eight);
-    const __m128 s = _mm_setr_ps(kLut.v[x->d[0] & 0x7F], kLut.v[x->d[1] & 0x7F], kLut.v[x->d[2] & 0x7F],
-                                 kLut.v[x->d[3] & 0x7F]);
-    ws = _mm512_permutexvar_ps(lane, _mm512_castps128_ps512(s));
+    const __m512i dup = _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3), _mm512_castsi256_si512(q));
+    const __m512i codes = _mm512_mask_srli_epi64(dup, 0xaa, dup, 4);
+    aw = _mm512_permutexvar_epi8(codes, abs_vals);
+    sm = _mm512_test_epi8_mask(codes, _mm512_set1_epi8(8));
+
+    const __m128i lane = _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const __m128i idx = _mm_shuffle_epi8(_mm_loadu_si32(x->d), lane);
+    const __m512i hi = _mm512_permutex2var_epi8(_mm512_load_si512(kLut.v), _mm512_castsi128_si512(idx),
+                                                _mm512_load_si512(kLut.v + 64));
+    ws = _mm512_cvtph_ps(_mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm512_castsi512_si128(hi)), 7));
 }
 
 // Pre-pack activations and scales per block: tb[ib * NT + t] so rows stream sequentially with aligned 512-bit loads.
@@ -93,9 +89,6 @@ inline void prep_tokens(const block_q8_0* const* y, int nb, TokBlk* tb) {
 template <int R, int NT>
 inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, float (*res)[kMaxT]) {
     const __m512i abs_vals = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kabs_fp4));
-    const __m256i m4b = _mm256_set1_epi8(0x0f);
-    const __m512i eight = _mm512_set1_epi8(8);
-    const __m512i lane = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
     const __m512i zero = _mm512_setzero_si512();
     __m512 acc[R][NT];
     for (int k = 0; k < R; ++k)
@@ -104,7 +97,7 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
         __m512i aw[R];
         __mmask64 sm[R];
         __m512 ws[R];
-        for (int k = 0; k < R; ++k) decode(w[k] + ib, abs_vals, m4b, eight, lane, aw[k], sm[k], ws[k]);
+        for (int k = 0; k < R; ++k) decode(w[k] + ib, abs_vals, aw[k], sm[k], ws[k]);
         const TokBlk* tk = tb + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
             const __m512i a = _mm512_load_si512(&tk[t].a);
@@ -133,8 +126,17 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
         const block_nvfp4* w[2] = {(const block_nvfp4*) (blob + (size_t) r * gu_row),
                                    (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row)};
         rows_dot<2, NT>(w, nb, tb, res);
-        for (int t = 0; t < NT; ++t) {
-            ff[t][r] = swiglu(glu, res[0][t] * sg, res[1][t] * su);
+        if (glu.limit > 0.f && !glu.gelu && !(glu.gate_softcap > 0.f)) {
+            // The positive limit is the second operand, as fmin/fmax should
+            // return it on qNaNs. Signed zero never ties a nonzero limit.
+            const __m128 cap = _mm_set_ss(glu.limit), neg = _mm_set_ss(-glu.limit);
+            for (int t = 0; t < NT; ++t) {
+                const float g = _mm_cvtss_f32(_mm_min_ss(_mm_set_ss(res[0][t] * sg), cap));
+                const float u = _mm_cvtss_f32(_mm_max_ss(_mm_min_ss(_mm_set_ss(res[1][t] * su), cap), neg));
+                ff[t][r] = swiglu({}, g, u);
+            }
+        } else {
+            for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, res[0][t] * sg, res[1][t] * su);
         }
     }
 }
@@ -148,16 +150,19 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
     TokBlk* tb = tok_buf();
     prep_tokens<NT>(y, nb, tb);
     float res[2][kMaxT];
-    int r = r0;
-    for (; r + 2 <= r1; r += 2) {
+    // Stream each half of this worker's span contiguously. Pairing adjacent
+    // rows would skip one whole row in each stream at every iteration.
+    const int pairs = (r1 - r0) / 2;
+    for (int r = r0; r < r0 + pairs; ++r) {
         const block_nvfp4* w[2] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes),
-                                   (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes)};
+                                   (const block_nvfp4*) (w0 + (size_t) (r + pairs) * row_bytes)};
         rows_dot<2, NT>(w, nb, tb, res);
         for (int t = 0; t < NT; ++t) {
             out[t][r] = res[0][t] * sd;
-            out[t][r + 1] = res[1][t] * sd;
+            out[t][r + pairs] = res[1][t] * sd;
         }
     }
+    const int r = r0 + 2 * pairs;
     if (r < r1) {
         const block_nvfp4* w[1] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes)};
         rows_dot<1, NT>(w, nb, tb, res);

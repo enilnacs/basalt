@@ -26,10 +26,11 @@ struct alignas(64) ExpertQueue {
     alignas(64) uint32_t ready;
 };
 
+// With allow_skip, the -1 sentinel has a group but no rows or device pointer.
 // table is a device array of 512 pointers. The device plan contains only hits.
 // The host gets all groups, or nu = -1 for invalid input. Both start arrays
 // contain a terminal offset even when the corresponding group count is zero.
 void dispatch_resident(const uint8_t** table, const ResidentDelta& delta, ExpertQueue* queue, uint32_t seq,
                        const int32_t* ids, int entries, unsigned long long* ptr, int32_t* start, int32_t* ng,
-                       int32_t* dst, int32_t* tok, void* stream);
+                       int32_t* dst, int32_t* tok, void* stream, bool allow_skip = false);
 } // namespace basalt::models::hy4flash

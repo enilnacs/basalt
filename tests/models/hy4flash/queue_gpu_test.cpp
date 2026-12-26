@@ -34,18 +34,19 @@ template<class T> bool same(const T* a, const T* b, int n) {
 
 // Independent stable grouping by original route index. The host sees every expert,
 // the GPU plan sees the same ordered subsequence filtered to resident experts.
-static void reference(const ResidentMap& map, const int32_t* ids, int n, ExpertQueue& q, Plan& p) {
+static void reference(const ResidentMap& map, const int32_t* ids, int n, ExpertQueue& q, Plan& p, bool allow_skip) {
     for (int i = 0; i < n; ++i)
-        if (unsigned(ids[i]) >= 512u) { q.nu = -1; return; }
+        if (unsigned(ids[i]) >= 512u && !(allow_skip && ids[i] == -1)) { q.nu = -1; return; }
     int all = 0, hits = 0;
     for (int i = 0; i < n; ++i) {
         const int e = ids[i];
         if (std::find(ids, ids + i, e) != ids + i) continue;
         const int u = q.nu++;
         q.uniq[u] = e;
-        q.dev[u] = map.blob[e];
+        q.dev[u] = e < 0 ? nullptr : map.blob[e];
         for (int j = i; j < n; ++j) if (ids[j] == e) {
             q.group[j] = u;
+            if (e == -1) continue;
             q.row[all] = j;
             q.tok[all++] = j / K;
             if (q.dev[u]) {
@@ -116,7 +117,7 @@ int main() {
         for (int e = 384; e < 512; ++e) map.blob[e] = w + stride * (e % K);
         CK(cudaMemcpyAsync(table, &map, sizeof map, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st)); // map will be changed in place below
-        for (int v = 0; v < 12; ++v) {
+        for (int v = 0; v < 32; ++v) {
             ResidentDelta delta{};
             const auto set = [&](int e, const uint8_t* ptr) {
                 delta.ids[delta.n] = e;
@@ -136,13 +137,21 @@ int main() {
             }
             if (v == 9) ids[n / 2] = -1;
             if (v == 10) ids[n - 1] = 512;
+            const bool allow_skip = v >= 12;
+            if (v == 12) ids[0] = -1;
+            if (v == 13) ids[n - 1] = -1;
+            if (v == 14) std::fill_n(ids, n, -1);
+            if (v == 15) ids[0] = -2;
+            if (v == 16) ids[0] = 512;
+            if (v >= 17) for (int i = 0; i < n; ++i)
+                ids[i] = (rng() % 6 == 0) ? -1 : (int)(rng() % 48) + 360;
             ExpertQueue want{};
             Plan p{}, z{};
-            reference(map, ids, n, want, p);
+            reference(map, ids, n, want, p, allow_skip);
             ++seq;
             CK(cudaMemcpyAsync(di, ids, n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
             CK(cudaMemsetAsync(dp, 0x55, sizeof(Plan), st));
-            dispatch_resident(table->blob, delta, queue, seq, di, n, dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, st);
+            dispatch_resident(table->blob, delta, queue, seq, di, n, dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, st, allow_skip);
             CK(cudaGetLastError());
             const auto flush = cudaStreamQuery(st);
             if (flush != cudaErrorNotReady) CK(flush);
@@ -156,8 +165,8 @@ int main() {
                 EXPECT(same(host->uniq, want.uniq, want.nu));
                 EXPECT(same(host->dev, want.dev, want.nu));
                 EXPECT(same(host->start, want.start, want.nu + 1));
-                EXPECT(same(host->row, want.row, n));
-                EXPECT(same(host->tok, want.tok, n));
+                EXPECT(same(host->row, want.row, want.start[want.nu]));
+                EXPECT(same(host->tok, want.tok, want.start[want.nu]));
                 EXPECT(same(host->group, want.group, n));
             }
             ResidentMap actual{};

@@ -608,9 +608,10 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     // and the Q8 activation are already queued on st. Only experts in this
     // window may be read. lookup stamps those before fetch can claim a victim.
     // Keep the short-window host planner. A wide window can amortize the mapped queue.
+    const bool tail_overlap = lossy_ && lossy_->route_tail_skip() == 13 && lossy_->route_prior() == 0.0f;
     const bool early = sc_->queue_device && (size_t) tl < sc_->resident_host.size() &&
                        G >= 5 && G <= kMaxWindow && G <= 8 && K == 16 && !peer && !tier_->peer() &&
-                       !split_ && !lossy_ && !big_bufs_ && !diag(l) && !tier_->reads_open() &&
+                       !split_ && (!lossy_ || tail_overlap) && !big_bufs_ && !diag(l) && !tier_->reads_open() &&
                        !tier_->tier_failed() && !tier_->keeping_for_prompt() && !tier_->spill().experts && bsegs_.size() <= 1 &&
                        prompt_plan::grouped_fp4(g_, el);
     if (early) {
@@ -628,7 +629,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         }
         auto* p = static_cast<Plan*>(ex_plan_);
         dispatch_resident(table, delta, sc_->queue_device, ++sc_->queue_seq, ids_ + (size_t) g0 * K, G * K,
-                          p->ptr, p->start, p->ng, p->dst, p->tok, st);
+                          p->ptr, p->start, p->ng, p->dst, p->tok, st, tail_overlap);
         kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) l], p->ptr, p->start, p->ng, p->dst, p->tok,
                                                G * K, G * K, ex_xq_, ex_scr_, ex_rows_, st);
         if (time_joins_) {
@@ -650,8 +651,14 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         const ExpertQueue& q = *sc_->queue_host;
         nu = q.nu;
         // The same stream published both activation and IDs before ringing this queue.
-        bool valid = h_words_[0] == sc_->seq_want && nu > 0 && nu <= G * K && q.start[0] == 0 && q.start[nu] == G * K;
+        bool valid = h_words_[0] == sc_->seq_want && nu > 0 && nu <= G * K && q.start[0] == 0 && q.start[nu] <= G * K;
+        int dropped = -1;
         for (int i = 0; valid && i < nu; ++i) {
+            if (tail_overlap && q.uniq[i] == -1) {
+                valid = dropped < 0 && q.start[i] == q.start[i + 1] && !q.dev[i];
+                dropped = i;
+                continue;
+            }
             valid = q.start[i] < q.start[i + 1] && q.start[i + 1] <= G * K && (unsigned) q.uniq[i] < 512;
             for (int j = q.start[i]; valid && j < q.start[i + 1]; ++j) {
                 const int r = q.row[j];
@@ -659,6 +666,15 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
                         q.tok[j] == r / K && (j == q.start[i] || q.row[j - 1] < r);
             }
         }
+        if (valid && dropped >= 0) {
+            int skipped = 0;
+            for (int r = 0; valid && r < G * K; ++r) {
+                if (h_ids_[r] != -1) continue;
+                valid = q.group[r] == dropped;
+                ++skipped;
+            }
+            valid = valid && skipped > 0 && q.start[nu] + skipped == G * K;
+        } else if (valid) valid = q.start[nu] == G * K;
         if (!valid) {
             cudaStreamSynchronize(st);
             pd.on = false;
@@ -667,8 +683,8 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         }
         std::copy_n(q.uniq, nu, uniq);
         std::copy_n(q.start, nu + 1, start);
-        std::copy_n(q.row, G * K, pd.row);
-        std::copy_n(q.tok, G * K, pd.tok);
+        std::copy_n(q.row, start[nu], pd.row);
+        std::copy_n(q.tok, start[nu], pd.tok);
         std::copy_n(q.group, G * K, uidx);
     } else {
         if (slot_of_.size() != (size_t) g_.n_expert + 1) slot_of_.assign((size_t) g_.n_expert + 1, -1);
@@ -719,7 +735,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     // When three or more first touches would be stranded on the CPU, let the existing
     // link policy consider the most reused one. Never promote it if the bus declines.
     int extra = -1, cold = 0;
-    if (!peer && !tier_->peer() && !split_ && !big_bufs_ && G <= 4 && !lossy_ && !diag(l) &&
+    if (!peer && !tier_->peer() && !split_ && !big_bufs_ && G <= 4 && (!lossy_ || tail_overlap) && !diag(l) &&
         !tier_->reads_open() && !tier_->tier_failed() && !tier_->spill().experts && prompt_plan::grouped_fp4(g_, el)) {
         for (int i = 0; i < nu; ++i) {
             if (lk.dev[i] || lk.peer[i] || lk.again[i] || lk.dropped[i] || lk.reading[i]) continue;
@@ -727,9 +743,18 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
             if (extra < 0 || start[i + 1] - start[i] > start[extra + 1] - start[extra]) extra = i;
         }
     }
-    if (cold >= 3) lk.again[extra] = true;
+    if (cold >= 3) {
+        lk.again[extra] = true;
+        if (tail_overlap && time_joins_) {
+            static thread_local bool noted = false;
+            if (!noted) basalt::log::info("basalt hy4flash", "short-window admission active with tail skipping");
+            noted = true;
+        }
+    }
     core::ExpertTier::FetchBoundary boundary;
-    const bool split_fetch = !peer && !tier_->peer() && !split_ && !lossy_ && !big_bufs_ && !diag(l) &&
+    // Split only completed fetches. Tail-skipped entries have no device pointer
+    // and remain on zero_row() in the original router order for both groups.
+    const bool split_fetch = !peer && !tier_->peer() && !split_ && (!lossy_ || tail_overlap) && !big_bufs_ && !diag(l) &&
                              !tier_->reads_open() && !tier_->spill().experts && G <= kMaxWindow && G <= 8 &&
                              prompt_plan::grouped_fp4(g_, el);
     const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start)
@@ -787,7 +812,6 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     };
     Put& put = *(Put*) put_host(sizeof(Put));
     int ne = 0;
-    const int nhits = make_plan(put.plan, false, ne);
     for (int r = 0; r < G * K; ++r)
         put.rows[r] = (unsigned long long) (lk.dev[uidx[r]]       ? ex_rows_ + (size_t) r * L
                                               : lk.dropped[uidx[r]] ? tier_->zero_row()
@@ -827,8 +851,12 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
             }
         }
         const int ng = make_plan(p2, true, ne, boundary.last, true);
+        // The prefix and tail plans share storage on st. Only the grouped
+        // tail case can hide its plan upload behind the last pending copy.
+        const bool stage = tail_overlap && boundary.prefix;
+        if (stage) put_words(&p2, ex_plan2_, (int) (sizeof(Plan) / 4), st);
         if (!tier_->await_fetch(st, err)) return false;
-        put_words(&p2, ex_plan2_, (int) (sizeof(Plan) / 4), st);
+        if (!stage) put_words(&p2, ex_plan2_, (int) (sizeof(Plan) / 4), st);
         launch(ex_plan2_, ng, ne);
         tier_->release_fetch(st);
     }

@@ -328,7 +328,10 @@ void test_q8_planes_mmvq_parity(std::mt19937& rng) {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     struct Sh { const char* name; int M, K; };
     const Sh shs[] = {{"w.proj [8664x2304]", 8664, 2304}, {"w.out [2304x3072]", 2304, 3072}, {"lm_head [65536x2304]", 65536, 2304},
-                      {"shared gate [512x2048]", 512, 2048}, {"shared down [2048x512]", 2048, 512}};
+                      {"shared gate [512x2048]", 512, 2048}, {"shared down [2048x512]", 2048, 512},
+                      {"latent [3072x1536]", 3072, 1536}, {"gate [8192x3072]", 8192, 3072},
+                      {"heads [2048x1024]", 2048, 1024}, {"down [512x8192]", 512, 8192},
+                      {"down [512x16384]", 512, 16384}};
     constexpr int TMAX = 128;
     for (const auto& s : shs) {
         std::vector<float> wf((size_t) s.M * s.K);

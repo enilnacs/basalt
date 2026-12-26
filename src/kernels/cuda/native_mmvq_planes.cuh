@@ -285,6 +285,70 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
     }
 }
 
+// One warp per output row. Only immutable model weights can be fetched
+// ahead of the PDL dependency. Each lane owns 8 or 16 bytes per iteration.
+// Keep the original four floating-point chains, including their final tree.
+template<int NC, int Batch, bool Wide>
+__global__ void __launch_bounds__(128) short_q8p_kernel(Q8Planes w, SegArgs a, int nb) {
+    constexpr int L = Wide ? 2 : 4, Step = 32 / L, Stride = Step * Batch;
+    const SegPick p = seg_pick(a, int(blockIdx.x));
+    const int lane = threadIdx.x & 31, part = lane % L;
+    const int row = p.bx * 4 + int(threadIdx.x >> 5);
+    const bool valid = row < p.n_out;
+    const int r = p.row0 + (valid ? row : p.n_out - 1);
+    const int8_t* code = w.codes + size_t(r) * nb * 32;
+    const half* scale = w.scales + size_t(r) * nb;
+    const int block = lane / L;
+    float acc[NC] = {};
+    for (int base = 0; base < nb; base += Stride) {
+        int2 lo[Batch], hi[Batch];
+        float dw[Batch];
+#pragma unroll
+        for (int k = 0; k < Batch; ++k) {
+            const int kb = base + k * Step + block;
+            if constexpr (Wide) {
+                const uint4 v = __ldg(reinterpret_cast<const uint4*>(code + kb * 32) + part);
+                lo[k] = make_int2(v.x, v.y);
+                hi[k] = make_int2(v.z, v.w);
+            } else {
+                lo[k] = __ldg(reinterpret_cast<const int2*>(code + kb * 32) + part);
+            }
+            dw[k] = __half2float(__ldg(scale + kb));
+        }
+        if (base == 0) {
+            pdl_launch_dependents();
+            pdl_wait();
+        }
+#pragma unroll
+        for (int k = 0; k < Batch; ++k) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const Q81Block* xb = p.x + size_t(c) * nb + base + k * Step + block;
+                const int* u = reinterpret_cast<const int*>(xb->qs) + (8 / L) * part;
+                int v = DP4A(lo[k].x, u[0], DP4A(lo[k].y, u[1], 0));
+                if constexpr (Wide) v = DP4A(hi[k].x, u[2], DP4A(hi[k].y, u[3], v));
+                else v += __shfl_xor_sync(0xffffffffu, v, 2);
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                const float sc = __fmul_rn(dw[k], __low2float(xb->ds));
+                acc[c] = fmaf(sc, float(v), acc[c]);
+#pragma unroll
+                for (int j = 1; j < Step / 4; ++j) {
+                    const int z = __shfl_down_sync(0xffffffffu, v, 4 * L * j);
+                    const float s = __shfl_down_sync(0xffffffffu, sc, 4 * L * j);
+                    acc[c] = fmaf(s, float(z), acc[c]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float s01 = __fadd_rn(acc[c], __shfl_down_sync(0xffffffffu, acc[c], L));
+        const float s23 = __shfl_down_sync(0xffffffffu, s01, 2 * L);
+        if (valid && lane == 0) p.y[size_t(c) * p.n_out + row] = __fadd_rn(s01, s23);
+    }
+}
+
+
 // The int8-row form up to 3 columns, up to 3 matrices of one input in one launch: the planes' chain above (d_w 1,
 // then the sum times the row's scale), a warp a row streaming it 16 bytes a lane - lane pair i the block i of each 16,
 // so lanes 8 j + 2 c hold chain c's four blocks of the step (added in order by lane c). The steps' loads of a batch go
@@ -465,6 +529,29 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
         if (((uintptr_t) x[k] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
     }
     if (gemv && !one) throw std::invalid_argument("native MMVQ: the four-row blocks take one matrix's segments");
+    // Short Q8_0 products. Use paired loads for smaller two-column
+    // projections. Each iteration consumes a whole number of blocks.
+    if (gemv && !w[0].row_scales && softcap == 0.f && (uintptr_t(w[0].codes) & 15u) == 0 &&
+        (n_in == 1024 || n_in == 1536 || n_in == 3072 || n_in == 8192 || n_in == 16384)) {
+        const auto narrow = [=](auto fn) {
+            launch_pdl(fn, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in / 32);
+        };
+        if (ncols == 2) {
+            if (n_in == 3072 && end >= 2048) narrow(short_q8p_kernel<2, 1, true>);
+            else if (n_in == 1536 || n_in == 3072) narrow(short_q8p_kernel<2, 2, false>);
+            else narrow(short_q8p_kernel<2, 2, true>);
+            return;
+        }
+        if (ncols == 3) {
+            if (n_in == 3072 && end >= 2048) narrow(short_q8p_kernel<3, 2, true>);
+            else narrow(short_q8p_kernel<3, 1, true>);
+            return;
+        }
+        if (ncols == 1 && n_in != 1536) {
+            narrow(short_q8p_kernel<1, 2, true>);
+            return;
+        }
+    }
     if (gemv) {
         switch (ncols) {
         case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;

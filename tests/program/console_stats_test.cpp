@@ -18,6 +18,31 @@ static int g_fail = 0;
 
 namespace {
 
+void solo_handoff() {
+    ConsoleStats s;
+    s.start(0);
+    // One HY41 anchor, then a shared window. Neither counting path changes the wire tally.
+    const LookupCounts first{486, 590, 66};
+    s.lookups_begin({});
+    s.window(0, 0, 0, 1);
+    s.lookups_end(first);
+    const auto extra = s.before_windows(0, first);
+    CHECK(extra.hits == 0 && extra.lookups == 0 && extra.offloaded == 0);
+    const auto prompt = s.before_windows(0, {493, 601, 69});
+    CHECK(prompt.hits == 7 && prompt.lookups == 11 && prompt.offloaded == 3);
+    s.lookups_begin(first);
+    s.window(0, 2, 1, 2);
+    s.window(1, 0, 0, 1);
+    s.lookups_end({1500, 1800, 200});
+    const auto& total = s.slot(0)->look;
+    CHECK(extra.hits + total.hits == 1500 && extra.lookups + total.lookups == 1800);
+    CHECK(extra.offloaded + total.offloaded == 200);
+    CHECK(s.slot(1)->look.hits == 1014);
+    s.start(0);
+    CHECK(s.before_windows(0, first).hits == first.hits);
+    CHECK(s.before_windows(3, first).offloaded == first.offloaded);
+}
+
 void slot_counts() {
     ConsoleStats s;
     s.on = true;
@@ -177,6 +202,7 @@ void weight_slices() {
 }  // namespace
 
 int main() {
+    solo_handoff();
     slot_counts();
     timing();
     map_line();

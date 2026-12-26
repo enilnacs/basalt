@@ -6,10 +6,12 @@
 #include "basalt/log.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "basalt/program/options.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
+#include "models/hy4flash/context_policy.hpp"
 #include "models/hy4flash/meta.hpp"
 #include "models/hy4flash/model.hpp"
 
@@ -126,12 +128,27 @@ public:
 
     // --kv (the sparse layers' latent rows, fp16 by default), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
 
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id != model::Flag::ple_row_cache) return false;
+        o.engram_cache_rows = value.number;
+        return true;
+    }
+
+    bool kv_resident_host() const override { return true; }
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8", true}, {"nvfp4", true}, {"f32"}}; }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt hy4flash")) return code;
+        if (const char* why = ctxp::placement_error(o.kv_resident, o.kv_host_vmm, o.kv_host_vmm_auto, o.gpu_mode.empty())) {
+            basalt::log::error("basalt hy4flash", "%s", why);
+            return 2;
+        }
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
+            return 2;
+        }
+        if (o.engram_cache_rows < 0 || o.engram_cache_rows > UINT32_MAX) {
+            basalt::log::error("basalt hy4flash", "--ple-row-cache must fit an unsigned 32-bit row count");
             return 2;
         }
         dfly_finish_flags(o);

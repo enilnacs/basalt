@@ -239,9 +239,11 @@ Flow Request::complete() {
             sl.sum_ms = decode_ms;
             sl.sum_drafts_accepted = draft_accepted;
             sl.sum_drafts_offered = draft_offered;
-            sl.sum_hits = dc.hits;
-            sl.sum_lookups = dc.lookups;
-            sl.sum_offloaded = dc.offloaded;
+            // end_slot adds this slot's full tally, including the initial solo window.
+            const auto extra = runtime_.stats.before_windows(runtime_.admit_slot, {dc.hits, dc.lookups, dc.offloaded});
+            sl.sum_hits = extra.hits;
+            sl.sum_lookups = extra.lookups;
+            sl.sum_offloaded = extra.offloaded;
             in_batch = true;
             sl.ids = runtime_.live;
             sl.adapter = runtime_.adapter_cached;

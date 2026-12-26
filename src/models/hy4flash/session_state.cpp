@@ -1,8 +1,49 @@
 // src/models/hy4flash/session_state.cpp - Session state: KV back, trim and pool, expert counts and map, info words, memory limits, running state and cell save and restore.
 #include "models/hy4flash/session_internal.hpp"
+#include "models/hy4flash/prompt_plan.hpp"
 #include "basalt/core/cell_copy.hpp"
 
 namespace basalt::models::hy4flash {
+
+model::Result Session::warm_prompt() {
+    constexpr int n = 32;
+    static_assert(n > kMaxWindow);   // the prompt path does not take decode lookups or train the profile
+    if (split_ || m_.sessions() != 1 || !tier_ || !m_.dfly() || m_.context() < n || g_.n_vocab < 5000 ||
+        backed_ || active_state_ || !hist_.empty() || big_.rows || tier_->spill().experts || m_.diag_rows() ||
+        !m_.diag_dump().empty() || m_.flags().diag_tier_frozen || m_.flags().reproducible ||
+        !prompt_plan::grouped_pack(g_, m_.pack().experts)) return {};
+    const core::OnDevice on(m_.device());
+    const double start = now_ms();
+    auto result = kv_back(n);
+    if (result.ok()) {
+        std::string err;
+        // Only use free memory. Preallocating the exact size also prevents falling back to a decode window.
+        if (make_bufs(big_, n, err)) {
+            int32_t ids[n];
+            for (int i = 0; i < n; ++i) ids[i] = 1000 + (i * 337) % 4000;
+            model::PrefillRequest r;
+            r.tokens = ids;
+            r.n_tokens = r.total_tokens = n;
+            r.rows_after = 0;
+            result = prefill_chunk(r);
+            end_prompt();
+            hist_.clear();
+            if (result.ok()) basalt::log::info("basalt hy4flash", "prompt warmup: %d tokens in %.1f ms", n, now_ms() - start);
+        }
+    }
+    kv_trim(0);
+    return result.status == model::Status::Refused ? model::Result{} : result;
+}
+
+void Session::between_requests() {
+    report_cpu_wait();
+    profile_writer_.save(m_, m_.flags(), g_.n_layers - g_.n_dense, g_.n_expert, /*exiting=*/false);
+}
+
+void Session::end_serving() {
+    report_cpu_wait();
+    profile_writer_.save(m_, m_.flags(), g_.n_layers - g_.n_dense, g_.n_expert, /*exiting=*/true);
+}
 
 // ---- the KV pool (model/adapter.hpp): each card's latent caches, pooled keys and slot state back from that card's pool
 model::Result Session::kv_back(int64_t positions) {
@@ -32,7 +73,7 @@ std::string Session::kv_pool_line() const {
     char line[200];
     const core::KvPool& p = m_.kv_pool(0).pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) (pk_[0].backing() + pk_[1].backing()) / 1048576.0);
+                  (double) p.budget() / 1048576.0, (double) (pk_[0].device_backing() + pk_[1].device_backing()) / 1048576.0);
     return line;
 }
 
@@ -102,7 +143,7 @@ double Session::off_card_expert_share() const {
 // the conversation's memory as its pools back it now
 std::vector<Session::CardKv> Session::kv_by_card() const {
     std::vector<CardKv> out;
-    for (int c = 0; c < m_.cards(); ++c) out.push_back({m_.card_device(c), pk_[(size_t) c].backing()});
+    for (int c = 0; c < m_.cards(); ++c) out.push_back({m_.card_device(c), pk_[(size_t) c].device_backing()});
     return out;
 }
 
@@ -207,6 +248,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos < 0 || pos > cells_valid_ || !rope_.restore_checkpoint(head, RopeTrack::checkpoint_bytes(pos), pos))
         return {model::Status::Error, "hy4flash: invalid restored positions"};
+    std::string err;
+    if (!reset_hot_kv(err)) return {model::Status::Error, "hy4flash: " + err};
     cells_valid_ = pos;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     rope_on_ = rope_.has_image();
@@ -266,6 +309,7 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
         return {model::Status::Error, err};
     if (model::Result backed = kv_back(positions); !backed.ok()) return backed;
     cells_valid_ = 0;
+    if (!reset_hot_kv(err)) return {model::Status::Error, "hy4flash: " + err};
     if (!plan.copy(err)) return {model::Status::Error, err};
     cells_valid_ = positions;
     drain_prefetch();
@@ -277,7 +321,8 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
 
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     const core::OnDevice on(m_.device());
-    if (positions < 0 || positions > backed_) return {model::Status::Error, "hy4flash: positions that were never run"};
+    if (positions < 0 || positions > backed_ || positions > cells_valid_)
+        return {model::Status::Error, "hy4flash: positions that were never run"};
     cudaStreamSynchronize(stream_);
     if (split_) cudaStreamSynchronize(cs_[1].stream);
     kv.clear();
@@ -293,8 +338,9 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.idx_dim = g_.idx_dim;
         k.k.resize_for_overwrite((size_t) positions * rb);
         k.pooled.resize_for_overwrite(pools * pb);
-        // the pooled keys as far as the positions back them (the partial group's key past them is never read: zeros)
-        const size_t pooled_backed = std::min(k.pooled.size(), pool_backed_bytes(backed_));
+        // As in copy_cells_from, export only complete pools. A longer rejected branch
+        // may already have written the next key into the backed region. Zero that slot.
+        const size_t pooled_backed = (size_t) (positions / g_.idx_pool) * pb;
         const auto down = [&](const uint8_t* dev, core::ConversationBuffer& to, size_t bytes) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 if (at >= bytes) { std::memset(p, 0, n); return true; }
@@ -322,6 +368,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     const size_t k_bytes = (size_t) positions * (size_t) sparse_row_bytes();
     const size_t p_bytes = (size_t) pools * (size_t) g_.idx_dim * 2;
     cells_valid_ = 0;
+    if (!reset_hot_kv(e)) return {model::Status::Error, "hy4flash: " + e};
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;

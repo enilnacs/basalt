@@ -372,6 +372,14 @@ public:
     /// makes `main` wait for them. A direct file fetch also marks cold CPU misses in `reading`: wait
     /// with await_reads() and finish the CPU batch before the next lookup reuses the staging ring.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
+    /// For a single-stream series of direct slot copies, prefix is recorded immediately
+    /// before the final expert transfer. Consume the event before the next tier operation
+    /// can land these slots. An empty boundary means await_fetch covers the entire group.
+    struct FetchBoundary {
+        cudaEvent_t prefix = nullptr;
+        int last = -1;   ///< index into Lookup, independent of the transfer order
+    };
+    int fetch_split(int layer, Lookup& lk, FetchBoundary& boundary);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     int fetch_rows(int layer, Lookup& lk, const int* start);
     bool await_fetch(cudaStream_t main, std::string& err);
@@ -430,6 +438,9 @@ public:
     /// (or -1), and whether the tier failed. A model that keeps its own view of the places compares them with the copy
     /// it took when it last rebuilt that view.
     const std::vector<int32_t>& residency_table() const { return res_; }
+    /// On a settled layer, refresh an n_expert-sized mirror. Return the number of physical pointer
+    /// changes, recording at most capacity indices. Also catches remaps with identical logical slot IDs.
+    int resident_changes(int layer, const uint8_t** mirror, int* changed, int capacity) const;
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
     bool tier_failed() const { return tier_failed_; }
     bool reads_open() const { return reads_.is_open(); }
@@ -809,7 +820,7 @@ private:
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
-    int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
+    int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, FetchBoundary* boundary = nullptr);
 
     // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a
     // unified-memory GPU by reading misses via FileReads into a small shared device-accessible host ring and copying

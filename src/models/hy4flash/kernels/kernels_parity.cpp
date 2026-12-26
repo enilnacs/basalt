@@ -14,6 +14,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -484,6 +486,22 @@ void test_read_ahead() {
     const bool marked = m1[0] == 7 && m1[1] == 0;
     std::printf("%-30s held %s, marked %s  %s\n", "wait_word_mark", held ? "yes" : "no", marked ? "yes" : "no", held && marked ? "ok" : "FAIL");
     failures += !(held && marked);
+    uint64_t* elapsed = nullptr;
+    cudaMalloc(&elapsed, sizeof(uint64_t));
+    cudaMemsetAsync(elapsed, 0, sizeof(uint64_t), st);
+    wait_word_mark(d_word, 8, mark, st, elapsed);
+    cudaEventRecord(e0, st);
+    const bool waiting = cudaEventQuery(e0) == cudaErrorNotReady;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    *(volatile uint32_t*) h_word = 8;
+    cudaStreamSynchronize(st);
+    const bool wait_timed = waiting && host(mark, 2)[0] == 8 && host(elapsed, 1)[0] > 0;
+    std::printf("%-30s %s\n", "timed wait_word_mark", wait_timed ? "ok" : "FAIL");
+    failures += !wait_timed;
+    cudaFree(elapsed);
+    *(volatile uint32_t*) h_word = 7;
+    wait_word_mark(d_word, 7, mark, st);
+    cudaStreamSynchronize(st);
     // a gate product's rows (3072 -> 16384) as two ranges, and a buffer past L2's size that evicts them
     const int n_in = 3072, n_out = 16384, R = 2;
     const size_t wb = (size_t) n_out * (n_in / 32) * 34, flush_b = (size_t) 256 << 20;

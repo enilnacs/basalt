@@ -509,6 +509,34 @@ void bench_mla() {
         }
         cudaFree(work);
     }
+    // Prompt MLA, where a block takes all 32 heads of one row. Select groups of four consecutive
+    // cells spread over a 128K prefix, varying the groups by row and rotating the cache between calls.
+    {
+        constexpr int T = 512, N = 2048, cap = 131072;
+        MlaArgs a;
+        a.heads = 32;
+        a.row = KvRow::Nvfp4;
+        const size_t span = (size_t) cap * kv_row_bytes(a.row);
+        std::vector<int32_t> cells((size_t) T * N);
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < N; ++j)
+                cells[(size_t) t * N + j] = (j / 4) * (cap * 4 / N) + ((t * 13 + j / 4) % (cap / N)) * 4 + j % 4;
+        int32_t *df = dev(std::vector<int32_t>(T)), *dc = dev(std::vector<int32_t>(T, N)), *dl = dev(cells);
+        RowSpans rs;
+        rs.firsts = df;
+        rs.counts = dc;
+        rs.cells = dl;
+        rs.cells_stride = N;
+        float *qc = dev(randn((size_t) T * a.heads * (a.rank + a.rope), 0.3f)), *sk = dev(randn(a.heads));
+        float* lat = devf((size_t) T * a.heads * a.rank);
+        void* work = nullptr;
+        cudaMalloc(&work, mla_attend_work_bytes(a.heads, N, T));
+        const double us = timed(30, [&](int i) {
+            mla_attend(qc, wp + (i % (pool / span)) * span, rs, T, sk, a, 0, N, work, lat, st);
+        });
+        std::printf("bench: prompt NVFP4 %d heads, %d cells, %d rows: %.2f us\n", a.heads, N, T, us);
+        cudaFree(qc); cudaFree(sk); cudaFree(lat); cudaFree(df); cudaFree(dc); cudaFree(dl); cudaFree(work);
+    }
     cudaFree(wp);
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
@@ -628,6 +656,24 @@ static void test_cache_chunk(KvRow format) {
         rs.cells_stride = stride;
         mla_attend(dqcur, dc, rs, T, ds, a, 0, N, work, dlat, nullptr);
         const std::vector<float> got = host(dlat, (size_t) T * a.heads * a.rank);
+        if (format == KvRow::Nvfp4) {
+            // The same MMA over independently decoded cache rows must match bit for bit. Use the host
+            // half conversion for subnormal RoPE entries too.
+            std::vector<uint16_t> halves(dec.size());
+            for (size_t i = 0; i < dec.size(); ++i) {
+                const __half h = __float2half_rn(dec[i]);
+                std::memcpy(&halves[i], &h, sizeof(h));
+            }
+            uint16_t* dh = dev(halves);
+            MlaArgs plain = a;
+            plain.row = KvRow::Fp16;
+            mla_attend(dqcur, dh, rs, T, ds, plain, 0, N, work, dlat, nullptr);
+            const auto fp16 = host(dlat, got.size());
+            const bool same = std::memcmp(got.data(), fp16.data(), got.size() * sizeof(float)) == 0;
+            std::printf("NVFP4 against predecoded fp16 (%s): %s\n", use_cells ? "cells" : "spans", same ? "bitwise" : "FAIL");
+            failures += !same;
+            cudaFree(dh);
+        }
         std::vector<double> ref, win;
         for (int t = 0; t < T; ++t) {
             for (int h = 0; h < a.heads; ++h) {

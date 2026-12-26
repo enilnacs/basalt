@@ -30,6 +30,19 @@ const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
     return ext_.device_slot(direct_phys_.empty() ? i : direct_phys_[(size_t) i]);
 }
 
+int ExpertTier::resident_changes(int layer, const uint8_t** mirror, int* changed, int capacity) const {
+    const int32_t* slots = res_.data() + (size_t) layer * n_expert_;
+    int n = 0;
+    for (int i = 0; i < n_expert_; ++i) {
+        const uint8_t* current = slots[i] < 0 ? nullptr : slot_ptr(slots[i]);
+        if (mirror[i] == current) continue;
+        mirror[i] = current;
+        if (n < capacity) changed[n] = i;
+        ++n;
+    }
+    return n;
+}
+
 void ExpertTier::apply(const Pending& p) {
     const size_t in = (size_t) p.layer * n_expert_ + p.expert;
     res_[in] = p.slot;
@@ -71,8 +84,11 @@ void ExpertTier::land(int layer) {
             pending_[keep++] = p;
             continue;
         }
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
+            tier_failed_ = true;   // Never publish a pointer after its copy failed.
+            return;
+        }
         apply(p);
     }
     pending_.resize(keep);
@@ -93,10 +109,14 @@ void ExpertTier::land(int layer) {
 
 void ExpertTier::land_all() {
     finish_bulk();
+    if (tier_failed_) return;
     issue(-1, kAllPieces);
     for (const Pending& p : pending_) {
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier land_all layer %d sync: %s", p.layer, cudaGetErrorString(ce));
+            tier_failed_ = true;   // Never publish a pointer after its copy failed.
+            return;
+        }
         apply(p);
     }
     pending_.clear();
@@ -223,44 +243,6 @@ void ExpertTier::stamp_rows(int layer, const int32_t* ids, int rows, int k, cons
             if (const int e = ids[r * k + j]; e >= 0 && e < n_expert_) stamp_[base + (size_t) e] = at;
     }
     tick_ = at;   // a stamp is never ahead of the tick
-}
-
-std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
-    int dev = device_;
-    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes()) - lent_bytes_}};
-    for (const auto& p : peers_)
-        if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
-    return out;
-}
-
-uint64_t ExpertTier::ram_bytes() const {
-    if (ram_.empty() || cover_ <= 0) return 0;
-    uint64_t n = 0;
-    for (int l = 0; l < n_layers_; ++l)
-        n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
-                 ? ram_compact_span_[(size_t) l]
-                 : (uint64_t) (cover_ + ((!spare_.empty() && spare_[(size_t) l] >= 0) ? 1 : 0)) *
-                       s_.layers[(size_t) l].blob_bytes;
-    return n;
-}
-
-int64_t ExpertTier::gpu_slots() const {
-    int64_t n = slots();
-    for (const auto& p : peers_)
-        if (p) n += p->cache().slots();
-    return n;
-}
-
-void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups) {
-    if (!map_.is_open()) map_.open(n_layers_, n_expert_);
-    pair_home.clear();
-    for (int l = 0; l < n_layers_; ++l)
-        for (int e = 0; e < n_expert_; ++e) {
-            const Source s = locate(l, e);
-            pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
-        }
-    map_.take(lookups);
 }
 
 ExpertTier::Source ExpertTier::locate(int layer, int e) const {
@@ -666,7 +648,11 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     }
     if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
     pieces(dst, src, bytes, cudaMemcpyHostToDevice);
-    cudaEventRecord(events_[(size_t) ev], stream);
+    if (const cudaError_t rc = cudaEventRecord(events_[(size_t) ev], stream); rc != cudaSuccess) {
+        basalt::log::error(s_.area.c_str(), "recording expert copy event failed: %s", cudaGetErrorString(rc));
+        tier_failed_ = true;
+        return -1;
+    }
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
     return slot;
 }
@@ -794,7 +780,12 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) { return fetch_impl
 
 int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
 
-int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
+int ExpertTier::fetch_split(int layer, Lookup& lk, FetchBoundary& boundary) {
+    boundary = {};
+    return fetch_impl(layer, lk, nullptr, nullptr, &boundary);
+}
+
+int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, FetchBoundary* boundary) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     if (s_.diag_tier_frozen) return 0;
@@ -881,6 +872,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     }
     int started = 0;
     int far_started = 0;
+    cudaEvent_t previous = nullptr;
+    if (pc || use_scratch || spilling) boundary = nullptr;
     const int bank = fetch_scratch_bank_;
     uint64_t scratch_off = 0;
     bool waited_scratch = false;
@@ -906,6 +899,13 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             int32_t slot = -1;
             if (admit) slot = claim(layer, lk.experts[i], lk.host[i], fetch_stream_, false, /*whole=*/true);
             if (slot >= 0) {
+                if (boundary) {
+                    // claim(whole=true, later=false) just appended its event on fetch_stream_.
+                    // One event orders every preceding copy, regardless of the router order.
+                    const Pending& p = pending_.back();
+                    if (started >= 2) *boundary = {previous, i};
+                    previous = events_[(size_t) p.event];
+                }
                 lk.dev[i] = slot_ptr(slot);
                 lk.host[i] = nullptr;
                 ++started;
@@ -936,7 +936,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     }
     fetch_scratch_used_ = scratch_off > 0;
     if (started) {
-        cudaEventRecord(fetch_ev_, fetch_stream_);
+        if (const cudaError_t rc = cudaEventRecord(fetch_ev_, fetch_stream_); rc != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "recording fetch event failed: %s", cudaGetErrorString(rc));
+            tier_failed_ = true;
+        }
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }

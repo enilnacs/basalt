@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/kernels/mqa_chunk.cuh"
+#include "basalt/kernels/mma_f16.cuh"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "kv_latent.cuh"
 
@@ -113,6 +114,65 @@ struct RowPacked {
     }
     static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { bf16x2(v, k); }
 };
+
+using basalt::kernels::mma_f16::bf2_to_h2;
+using basalt::kernels::mma_f16::e4m3x2_to_h2;
+__device__ __forceinline__ uint16_t f16_bits(float v) { return __half_as_ushort(__float2half_rn(v)); }
+
+// Eight values of a cell's row (chunk ch of 72) as raw words, and the same as eight fp16 values. fp16 rows: the eight values. FP8
+// rows: chunks below 64 are eight E4M3 codes then their group's scale, the rest eight BF16 rope values; a code times its
+// power-of-two scale is exact in fp16 (the scales are at least 2^-13).
+__device__ __forceinline__ uint4 fetch8(const uint16_t* cache, size_t cell, int ch) {
+    return *reinterpret_cast<const uint4*>(cache + cell * 576 + ch * 8);
+}
+__device__ __forceinline__ uint4 fetch8(const uint8_t* cache, size_t cell, int ch) {
+    const uint8_t* row = cache + cell * kFp8RowBytes;
+    if (ch < kFp8Codes / 8) {
+        const uint2 c = *reinterpret_cast<const uint2*>(row + ch * 8);
+        return make_uint4(c.x, c.y, __float_as_uint(reinterpret_cast<const float*>(row + kFp8ScaleOff)[ch >> 4]), 0);
+    }
+    return *reinterpret_cast<const uint4*>(row + kFp8RopeOff + (ch - kFp8Codes / 8) * 16);
+}
+__device__ __forceinline__ uint4 half8(const uint16_t*, uint4 v, int) { return v; }
+__device__ __forceinline__ uint4 half8(const uint8_t*, uint4 v, int ch) {
+    if (ch >= kFp8Codes / 8) return make_uint4(bf2_to_h2(v.x), bf2_to_h2(v.y), bf2_to_h2(v.z), bf2_to_h2(v.w));
+    const __half2 s = __float2half2_rn(__uint_as_float(v.z));
+    return make_uint4(e4m3x2_to_h2(v.x & 0xffffu, s), e4m3x2_to_h2(v.x >> 16, s), e4m3x2_to_h2(v.y & 0xffffu, s), e4m3x2_to_h2(v.y >> 16, s));
+}
+
+template <KvRow F>
+__device__ __forceinline__ uint4 fetch8(const RowPacked<F>* cache, size_t cell, int ch) {
+    using K = KvLatent<F>;
+    const uint8_t* row = cache[cell].bytes;
+    if (ch >= 64) return reinterpret_cast<const uint4*>(row + K::rope)[ch - 64];
+    if constexpr (K::int8) {
+        const uint2 codes = reinterpret_cast<const uint2*>(row)[ch];
+        return make_uint4(codes.x, codes.y, __float_as_uint(K::scale(row, ch * 8)), 0);
+    } else {
+        return make_uint4(reinterpret_cast<const uint32_t*>(row)[ch], row[K::scales + ch / 2], 0, 0);
+    }
+}
+
+template <KvRow F>
+__device__ __forceinline__ uint4 half8(const RowPacked<F>*, uint4 v, int ch) {
+    if (ch >= 64) return make_uint4(bf2_to_h2(v.x), bf2_to_h2(v.y), bf2_to_h2(v.z), bf2_to_h2(v.w));
+    if constexpr (F == KvRow::Nvfp4) return basalt::kernels::kv4_decode8(v.x, v.y);
+    else {
+        const auto pair = [&](uint32_t q) {
+            const float s = __uint_as_float(v.z);
+            const float x = KvLatent<F>::decode(q, s), y = KvLatent<F>::decode(q >> 8, s);
+            return (uint32_t) f16_bits(x) | ((uint32_t) f16_bits(y) << 16);
+        };
+        return make_uint4(pair(v.x), pair(v.x >> 16), pair(v.y), pair(v.y >> 16));
+    }
+}
+
+// The rows a window row attends (RowSpans): row t's j-th cell.
+__device__ __forceinline__ int span_cell(const RowSpans& r, int ring, int t, int j) {
+    if (r.cells && !(r.fill && r.fill[t] > 0)) return r.cells[(size_t) t * r.cells_stride + j];
+    const int first = r.firsts[t];
+    return ring ? (first + j) % ring : first + j;
+}
 
 }  // namespace
 }  // namespace basalt::models::hy4flash

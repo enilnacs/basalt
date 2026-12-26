@@ -40,7 +40,21 @@ on disk and loads 110.3 GiB of weights. It loaded 111.3 GiB, with a BF16 drafter
 Allow additional room for the context and working buffers. The KV cache defaults to FP16.
 For a smaller sparse cache, experimental `--kv int8` kept 88.79% top-1 agreement on the short WikiText-2 check.
 `--kv fp8` and `--kv nvfp4` save more memory with [larger losses in agreement](../precision/hy41-flash.md#cache-precision).
+On one GPU with NVIDIA host NUMA VMM, [`--kv-resident host`](hy4-flash.md#memory) moves sparse latent rows to
+pinned RAM without changing their format. `--gpu-plan` counts those pages under `host.pinned`. The pooled keys and
+sliding windows stay on the card. Check both prompt and decode speed before choosing this placement.
 Image preprocessing and the encoder run, but the projector output has not been compared with BF16.
+
+In host KV mode the engine can reuse up to 2,048 selected latent rows per sparse layer.
+It checks the exact cell ID and excludes rows in the incoming window. A restore, a copy or a
+new prompt invalidates this temporary selection. For NVFP4 this uses about 9.85 MiB per chat.
+
+On one GPU, eligible NVFP4 windows can overlap expert calculations with the final expert
+transfer. Groups of three or more direct copies can start as soon as the penultimate copy
+has landed. Narrow windows keep the host planner. For windows of five to eight rows the
+GPU can prepare resident work before the host places the misses. Both plans scatter results
+to the original router rows. These scheduling decisions require no additional option and
+do not turn on route skipping.
 
 From the Basalt checkout, set `LLAMA` to a llama.cpp checkout with Hy4.1 support (tested with
 `3a4d30417`). Install the Python dependencies for both converters. Start with
@@ -131,6 +145,31 @@ As with DFly2, the attention's gate and output and the MLP matrices are rounded 
 to Q8_0. The KV expansion stays BF16. The drafter then takes 0.56 GiB of GPU memory instead of 1.59 GiB in BF16, which
 made decoding about 7% faster with no measurable loss in acceptance.
 The target checks every draft, so the drafter's rounding affects speed only. Packs converted earlier need no rebuild.
+
+### Checking draft and prompt performance
+
+DFly2.1 runs a new draft width directly once before recording its CUDA graphs. The changing context rows are
+gathered between graph segments. The graph lifetime follows the drafter's scratch space. Use
+`--diag-no-draft-graphs` to compare replay with the direct launches. The verifier still uses its own graphs.
+In a one-slot, single-GPU serve run, `--decode-timing` measures the time the GPU spends waiting for CPU expert
+results. The per-window mean includes windows that needed no such wait. It excludes CPU work overlapped with the GPU.
+
+With NVFP4 experts entirely in RAM or on the card and a context above 262,144, one GPU can reuse a layer's weights
+for up to four 8,192-token expert steps. The planner tries a smaller buffer when there is too little room or too
+little input. Attention still processes at most 2,048 rows at once. Check the actual chunk count in the engine log.
+`--diag-rows 8192` supplies the smaller control for a long read. Larger chunks may delay cancellation until the
+current chunk finishes.
+
+For a cold first-turn comparison, use `--diag-prompt-warmup` on a single GPU and slot. It reads 32 disposable
+tokens before READY on eligible packs. Record startup time and first-token time separately.
+
+### Saving an expert ranking
+
+`--expert-profile-save PATH` saves the order learned from completed requests. Use
+`--expert-profile-save-every 0` to write only on clean shutdown. A later start can read the file with
+`--expert-profile PATH`. With a JSON config use the corresponding engine keys without the leading dashes.
+Choose a separate writable path for each pack and compare against the shipped ranking on held-out requests.
+The file covers the 41 routed layers and 512 experts per layer. The first of the 42 layers is dense.
 
 ## Speed
 

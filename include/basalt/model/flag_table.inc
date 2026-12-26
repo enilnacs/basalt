@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 a4e68ef83f84744cb8962ffc7459069ca39641d0767e14ceff5a8e736d3c72ec
+// table sha256 9b1eab73328deed47fd5f74191e2d3d32fa02a290b73df88d5348a64b31b1fe8
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -27,7 +27,7 @@ BASALT_FLAG(conversation_cache_park_mode, "--conversation-cache-park-mode", Choi
 BASALT_FLAG(conversation_cache_prefault_mib, "--conversation-cache-prefault-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_idle_seconds, "--conversation-idle-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x11, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_batch_check, "--diag-batch-check", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_drafter_gpu, "--diag-drafter-gpu", Int, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_dump, "--diag-dump", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -39,6 +39,8 @@ BASALT_FLAG(diag_gpu_same, "--diag-gpu-same", Switch, true, false, 0x0, 0x0, 0, 
 BASALT_FLAG(diag_gpu_trace, "--diag-gpu-trace", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_logits, "--diag-logits", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_main_card_bits, "--diag-main-card-bits", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_no_draft_graphs, "--diag-no-draft-graphs", Switch, false, false, 0x10, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_prompt_warmup, "--diag-prompt-warmup", Switch, false, false, 0x10, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_rows, "--diag-rows", Int, false, false, 0x50, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_serial_prompt, "--diag-serial-prompt", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_sleep_refuse, "--diag-sleep-refuse", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -61,8 +63,8 @@ BASALT_FLAG(eos_ids, "--eos-ids", Custom, true, false, 0x0, 0x0, 0, "", "", "bas
 BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_cache, "--expert-cache", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_profile, "--expert-profile", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x3, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x3, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x13, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x13, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(force_zero_doorbell, "--force-zero-doorbell", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gap_warnings, "--gap-warnings", Custom, true, true, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gpu, "--gpu", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -81,7 +83,7 @@ BASALT_FLAG(image_pad_id, "--image-pad-id", I64, true, false, 0x0, 0x0, 0, "", "
 BASALT_FLAG(kv, "--kv", String, false, false, 0x6ff, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_disk, "--kv-disk", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(kv_resident, "--kv-resident", Custom, false, false, 0x60d, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_resident, "--kv-resident", Custom, false, false, 0x61d, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(late_edit_checkpoint, "--late-edit-checkpoint", Switch, false, false, 0x600, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(list_flags, "--list-flags")
 BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -103,7 +105,7 @@ BASALT_FLAG(plan_reclaim_mib, "--plan-reclaim-mib", Custom, true, false, 0x0, 0x
 BASALT_FLAG(ple_delay_us, "--ple-delay-us", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_inflight, "--ple-inflight", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_io, "--ple-io", String, false, false, 0x13, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(ple_row_cache, "--ple-row-cache", I64, false, false, 0x3, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(ple_row_cache, "--ple-row-cache", I64, false, false, 0x13, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(pool_affinity, "--pool-affinity", Choice, true, false, 0x0, 0x0, 0, "auto|p-cores|all", "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", "basalt generate")
 BASALT_FLAG(pool_workers, "--pool-workers", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ppl_base, "--ppl-base", String, true, false, 0x0, 0x0, 0, "", "", "basalt")

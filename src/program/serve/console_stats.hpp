@@ -115,6 +115,16 @@ public:
             s += (j ? "," : "") + std::to_string(t.accepted[j]) + "/" + std::to_string(t.offered[j]);
         return s + " " + std::to_string(t.look.peer) + "\n";
     }
+    // At solo-to-batch handoff, the console already counted the solo decode windows.
+    // Keep only the request work outside those windows for the combined log line.
+    LookupCounts before_windows(int b, LookupCounts request) const {
+        const auto* t = slot(b);
+        if (!t) return request;
+        const auto& w = t->look;
+        return {request.hits - w.hits, request.lookups - w.lookups, request.offloaded - w.offloaded,
+                request.files - w.files, request.peer - w.peer};
+    }
+
     const SlotTally* slot(int b) const { return b >= 0 && (size_t) b < tally_.size() ? &tally_[(size_t) b] : nullptr; }
 
     /// `kind`: "experts" (total pairs) or "weights" (total bytes of a dense model's layers).

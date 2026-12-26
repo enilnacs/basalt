@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_ring.cpp - Session expert ring and file reads, the CPU share and plan, share layers and the away staging, and the zero-copy checks.
 #include "models/hy4flash/session_internal.hpp"
+#include "models/hy4flash/prompt_plan.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -168,7 +169,10 @@ bool Session::ring_copy(int tl) {
     const std::vector<uint8_t>* away = (size_t) tl < away_.size() && !away_[(size_t) tl].empty() ? &away_[(size_t) tl] : nullptr;
     auto gone = [&](int x) { return away && (*away)[(size_t) x]; };   // the second card computes it
     std::vector<std::pair<int, uint8_t*>> file;   // only the pack holds them
-    const bool zc = prompt_pinned_ && layer_zero_copy(el);   // only the pinned staging reads the VRAM pointers
+    // Grouped FP4 reads the card's experts directly through fp4_blobs_, even without pinned MMQ staging.
+    // A full ring holds every remaining expert. Smaller rings keep their usual MMQ staging order.
+    const bool direct_fp4 = ring_cap_ == g_.n_expert && !split_ && !tier_->peer() && prompt_plan::grouped_fp4(g_, el);
+    const bool zc = direct_fp4 || (prompt_pinned_ && layer_zero_copy(el));
     int e = 0, p = 0;
     while (e < g_.n_expert && p < ring_cap_) {
         if (gone(e)) {
@@ -176,7 +180,7 @@ bool Session::ring_copy(int tl) {
             continue;
         }
         const core::ExpertTier::Source src = tier_->locate(tl, e);
-        if (zc && src.dev) {   // VRAM-resident expert is read zero-copy via w_ptrs: never D2D-copy into the ring
+        if (zc && src.dev) {   // the product reads this VRAM pointer directly
             ++e;
             continue;
         }

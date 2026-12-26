@@ -1,7 +1,9 @@
 // src/models/hy4flash/session.cpp - Session construction and card setup, the solo graphs, slot state release, and the card store, load and switch.
 #include "models/hy4flash/session_internal.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
+#include "models/hy4flash/kvroll.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -127,8 +129,9 @@ bool Session::init_card(int card, std::string& err) {
         return (float*) p;
     };
     if (card == head) fin_ = f(kMaxWindow * E);
-    ra_mark_ = (uint32_t*) alloc(8, ok);
-    if (ra_mark_) cudaMemset(ra_mark_, 0, 8);
+    time_joins_ = core::diagnostics().decode_timing && m_.cards() == 1 && m_.sessions() == 1;
+    ra_mark_ = (uint32_t*) alloc(16, ok);
+    if (ra_mark_) cudaMemset(ra_mark_, 0, 16);
     cells_stride_ = g_.idx_top_k + 2 * g_.idx_pool;
     max_heads_ = max_heads;
     if (card == head) {
@@ -171,9 +174,17 @@ bool Session::init_card(int card, std::string& err) {
     core::PooledKv& pk = pk_[(size_t) card];
     for (int l = 0; ok && l < g_.n_layers; ++l) {
         if (m_.card_of(l) != card || g_.swa[(size_t) l]) continue;
-        cache_[(size_t) l] = (uint8_t*) pk.add((uint64_t) sparse_row_bytes(), ctx, err);
+        const bool host = m_.flags().kv_host_vmm;
+        const uint64_t before = host ? pk.device_backing() : 0;
+        cache_[(size_t) l] = (uint8_t*) pk.add((uint64_t) sparse_row_bytes(), ctx, err, host);
+        if (!cache_[(size_t) l]) return false;
+        // An exhausted VA range can fall back to a plain device allocation. The host placement did not budget for it.
+        if (host && pk.device_backing() != before) {
+            err = "--kv-resident host could not reserve the host KV address range";
+            return false;
+        }
         ipool_[(size_t) l] = (uint16_t*) pk.add(pool_cell(), ctx, err);
-        if (!cache_[(size_t) l] || !ipool_[(size_t) l]) return false;
+        if (!ipool_[(size_t) l]) return false;
     }
     {
         const auto aligned = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
@@ -189,6 +200,7 @@ bool Session::init_card(int card, std::string& err) {
                 ival_[(size_t) l] = (float*) at;
                 igate_[(size_t) l] = (float*) (at + aligned(raw_bytes()));
                 at += 2 * aligned(raw_bytes());
+                if (m_.flags().kv_host_vmm) at += aligned(host_window::roll_bytes(sparse_row_bytes()));
             }
         }
         if (card == head) {
@@ -244,11 +256,34 @@ bool Session::drafter_init(std::string& e) {
     return true;
 }
 
+// Cache hits must precede the window's first position, and every gather replaces the
+// complete tag set. This excludes a rejected suffix, including after a partial trim.
+// Restores and new prompts can replace earlier positions too, so forget every tag.
+// The slot may next run on a different batch leader's stream. Finish these clears
+// before returning to the scheduler. No reset or synchronization per decode window.
+bool Session::reset_hot_kv(std::string& err) {
+    if (!m_.flags().kv_host_vmm || backed_ <= 0) return true;
+    const core::OnDevice on(m_.device());
+    cudaError_t rc = cudaSuccess;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        uint8_t* count = hot_kv(l);
+        if (!count) continue;
+        rc = cudaMemsetAsync(count, 0, sizeof(int32_t), stream_);
+        if (rc != cudaSuccess) break;
+    }
+    const cudaError_t done = cudaStreamSynchronize(stream_);
+    if (rc == cudaSuccess) rc = done;
+    if (rc == cudaSuccess) return true;
+    err = std::string("clearing the host KV working set: ") + cudaGetErrorString(rc);
+    return false;
+}
+
 // ---- the slot (continuous.md): its pooled memory backs with its first position and goes back with its last; the
 // drafter's own buffers are made as it starts and given back with it (counted in the head card's pool meanwhile)
 bool Session::ensure_slot_active(std::string& err) {
     if (active_state_) return true;
     if (!ensure_positions(std::max<int64_t>(backed_, 1), err)) return false;
+    if (!reset_hot_kv(err)) return false;   // also covers a slot remapped after kv_trim(0)
     const int ncards = split_ ? 2 : 1;
     for (int c = 0; c < ncards; ++c) {
         ToCard tc(*this, c);
@@ -393,7 +428,7 @@ uint64_t Hy4Model::raw_bytes() const { return (uint64_t) kRawRing * pack_.geo.id
 uint64_t Hy4Model::slot_buffer_bytes(int card) const {
     const auto take = [](uint64_t b) { return core::cuda_malloc_bytes(std::max<uint64_t>(b, 16)); };   // core::device_take
     const bool head = card == head_card();
-    return take(8) + (head ? take((uint64_t) kMaxWindow * pack().geo.n_embd * 4) + take(4 * 32) : 0);   // ra_mark_; fin_, pick_
+    return take(16) + (head ? take((uint64_t) kMaxWindow * pack().geo.n_embd * 4) + take(4 * 32) : 0);   // ra_mark_; fin_, pick_
 }
 
 uint64_t Hy4Model::slot_fixed_bytes(int card) const {
@@ -401,7 +436,10 @@ uint64_t Hy4Model::slot_fixed_bytes(int card) const {
     const auto aligned = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
     uint64_t bytes = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (card_of(l) == card) bytes += g.swa[(size_t) l] ? aligned(ring_bytes()) : 2 * aligned(raw_bytes());
+        if (card_of(l) == card) {
+            bytes += g.swa[(size_t) l] ? aligned(ring_bytes()) : 2 * aligned(raw_bytes());
+            if (flags_.kv_host_vmm && !g.swa[(size_t) l]) bytes += aligned(host_window::roll_bytes((int) cache_row_bytes()));
+        }
     if (card == head_card())
         bytes += aligned((uint64_t) kMaxWindow * g.n_vocab * 4) +
                  aligned(((uint64_t) bk::row_logprobs_scratch_floats(kMaxWindow, (int) g.n_vocab) + (uint64_t) kMaxWindow * (bk::kLogprobStride + 1)) * 4);
@@ -411,7 +449,7 @@ uint64_t Hy4Model::slot_fixed_bytes(int card) const {
 core::KvFloorShape Hy4Model::kv_floor_shape(int card) const {
     const Geometry& g = pack_.geo;
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-    const uint64_t fixed = slot_fixed_bytes(card), row = cache_row_bytes(), key = pool_key_bytes();
+    const uint64_t fixed = slot_fixed_bytes(card), row = flags_.kv_host_vmm ? 0 : cache_row_bytes(), key = pool_key_bytes();
     int sparse = 0;   // the card's sparse layers: each a latent cache and a pooled-key cache over the whole context
     for (int l = 0; l < g.n_layers; ++l) sparse += card_of(l) == card && !g.swa[(size_t) l];
     const int64_t ctx = context();

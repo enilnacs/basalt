@@ -54,6 +54,18 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 
 ## Memory
 
+- With the default `--ple-io direct`, the Engram table stays on disk. `--ple-row-cache` limits the
+  number of fetched rows retained in RAM. The default is 1,048,576 rows. Use 0 to disable the cache.
+  The memory plan counts the index up front. Row data grows as requests arrive, so allow space for
+  those rows in addition to the index. With `--ple-io ram`, the whole table replaces this cache.
+
+- **Host KV**. On one GPU, `--kv-resident host` moves sparse latent rows to pinned RAM with NVIDIA host NUMA VMM.
+  Pooled indexer keys and sliding windows stay on the GPU. `--gpu-plan` budgets the full context for every running
+  slot in RAM. The rows grow on demand. At 1,048,576 tokens with `--kv nvfp4`, 12 sparse layers use 4,992 MiB of
+  host storage per slot before page rounding. A prompt that fits one layer's rows in the idle expert output buffer
+  reuses them there across attention steps. Decode reads selected rows across PCIe. The freed VRAM can hold more
+  resident experts at the cost of extra PCIe traffic. Compare both modes on your workload. The default `--kv-resident 0` keeps rows on the GPU.
+  Numeric prefixes above zero, `auto`, and host placement with multiple GPUs are unsupported.
 - **Experts:** the shared expert tier, placed as DeepSeek's ([memory](deepseek41.md#memory)): the main card holds copies of
   the most routed experts, each peer card holds experts of its own, and system RAM holds the rest (the routed experts are
   77.8 GiB), computed there by the CPU. The start line `expert homes of 512 per layer: ...` gives the split. The start places

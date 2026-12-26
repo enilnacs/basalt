@@ -42,6 +42,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             err = "token " + std::to_string(t) + " is out of the vocabulary";
             return false;
         }
+    capture_ms_ = 0.0;   // once for both stages of a split window
     batch_cells_.clear();
     for (int i = 0; i < v.n; ++i)
         batch_cells_.emplace_back(static_cast<Session*>(v.ss[i]), v.reqs[i].pos + v.reqs[i].n_tokens);
@@ -150,6 +151,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const Session* lead = static_cast<const Session*>(v.ss[0]);
     const int h = v.head[i];
     const size_t V = (size_t) g_.n_vocab;
+    capture_ms_ = lead->capture_ms_;
     if (!lead->pipe_counted_) turn_count(r.n_tokens);
     last_rows_ = h;
     if (h == 0) return;

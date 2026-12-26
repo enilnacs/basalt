@@ -3,7 +3,33 @@
 
 namespace basalt::models::hy4flash {
 
+// Sample only at request boundaries. The counter excludes CPU work hidden by card work.
+void Session::report_cpu_wait() {
+    if (!time_joins_ || !timed_windows_ || !ra_mark_) return;
+    const core::OnDevice on(m_.device());
+    uint64_t ns = 0;
+    if (core::device_copy(&ns, ra_mark_ + 2, sizeof(ns), cudaMemcpyDeviceToHost) == cudaSuccess) {
+        const double ms = (ns - prev_wait_ns_) * 1e-6;
+        basalt::log::info("basalt hy4flash", "CPU expert wait %.3f ms in %d joins over %d windows (%.3f ms/window)",
+                          ms, timed_groups_, timed_windows_, ms / timed_windows_);
+        if (draft_capture_ms_ > 0.0)
+            basalt::log::info("basalt hy4flash", "DFly graph capture %.3f ms", draft_capture_ms_);
+        if (draft_stats_.calls) {
+            const auto& d = draft_stats_;
+            const int valid = d.calls - d.empty - d.invalid;
+            basalt::log::info("basalt hy4flash", "DFly returned %d proposals in %d calls, %d empty, "
+                              "first confidence mean %.4f (%d valid, %d invalid)",
+                              d.returned, d.calls, d.empty, valid ? d.first_sum / valid : 0.0, valid, d.invalid);
+            draft_stats_ = {};
+        }
+        draft_capture_ms_ = 0.0;
+        prev_wait_ns_ = ns;
+        timed_windows_ = timed_groups_ = 0;
+    }
+}
+
 void Session::turn_count(int n) {
+    if (time_joins_) ++timed_windows_;
     if (!tier_) return;
     const int64_t h = tier_->hits(), lk = tier_->lookups();
     ((turn_tokens_ < kEarlyTokens) ? early_h_ : late_h_) += h - turn_h0_;
@@ -26,6 +52,9 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     const core::OnDevice on(m_.device());
     set_card(m_.head_card());   // DFLY HOOK: the drafter reads the caches of the head card's layers
     const model::Result r = dfly_.draft_begin(anchor, pos, n, cache_, stream_, rope_on_ ? text_rope(pos) : pos);   // [vision]
+    const double draft_ms = dfly_.capture_ms();
+    capture_ms_ += draft_ms;
+    if (time_joins_) draft_capture_ms_ += draft_ms;
     early_window(anchor, pos);   // while the card runs the block
     set_card(0);
     return r;
@@ -35,11 +64,20 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     const core::OnDevice on(m_.device());
     set_card(m_.head_card());
     const model::Result r = dfly_.draft_end(ids, conf, max_n, n, stream_, need);
+    if (time_joins_ && r.ok()) {
+        auto& d = draft_stats_;
+        ++d.calls;
+        d.returned += n;
+        if (!n) ++d.empty;
+        else if (conf && conf[0] >= 0.0f && conf[0] <= 1.0f) d.first_sum += conf[0];
+        else ++d.invalid;
+    }
     set_card(0);
     return r;
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    capture_ms_ = 0.0;
     const core::OnDevice on(m_.device());
     if (r.n_tokens < 1) return {model::Status::Error, "hy4flash: an empty window"};
     std::string err;

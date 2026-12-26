@@ -150,6 +150,12 @@ void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, con
                      float* scores, int stride, void* stream);
 void idx_select_rows(const float* scores, int stride, const int32_t* meta, int rows, int k, int pool, int32_t* cells, int cells_stride, void* stream);
 
+/// Prompt selection for 511 complete four-cell pools and an unscored tail of 1..4 cells. Same order and meta as idx_select_rows.
+/// The caller supplies eight-byte aligned temporary space. Returns false before launch for unsupported shapes or short scratch.
+uint64_t idx_select_partition_bytes(int rows, int max_pool);
+bool idx_select_partitioned(const float* scores, int stride, const int32_t* meta, int rows, int max_pool, int32_t* cells,
+                            int cells_stride, void* scratch, uint64_t bytes, void* stream);
+
 /// y[t][r] = scale * w[r] . x[t] for r < rows over `cols` values, t < n_tok (w fp32 [rows][cols], cols % 4 == 0).
 void f32_gemm_rows(const float* x, const float* w, int rows, int cols, float scale, int n_tok, float* y, void* stream);
 /// out[i] = a[i] + b[i].
@@ -180,7 +186,7 @@ void weighted_sum_window(const float* const* rows, const float* w, int n_tok, in
 
 /// Holds the stream until *word (mapped host memory the host writes) equals `value`, fences, then stores `value` in mark[0]
 /// (device memory), which an l2_read_ahead on another stream stops at.
-void wait_word_mark(const uint32_t* word, uint32_t value, uint32_t* mark, void* stream);
+void wait_word_mark(const uint32_t* word, uint32_t value, uint32_t* mark, void* stream, uint64_t* wait_ns = nullptr);
 /// Byte ranges of device memory (16-byte aligned, 16-byte multiples) in the order the kernels after a wait read them; empty
 /// ones last.
 constexpr int kL2Ranges = 4;

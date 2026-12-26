@@ -1,5 +1,6 @@
 // src/program/serve/session_engine.cpp - the session server's start: its model and slots, the info lines, the memory
 // commands, and run_session.
+#include "basalt/core/diag.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -124,6 +125,12 @@ int SessionRuntime::init_after_input() {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
             return 1;
         }
+    if (basalt::core::diagnostics().prompt_warmup) {
+        if (const auto r = sessions_.front()->warm_prompt(); !r.ok()) {
+            basalt::log::error("basalt serve", "%s", r.message.c_str());
+            return 1;
+        }
+    }
     note_free_vram();
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own

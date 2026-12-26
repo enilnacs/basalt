@@ -21,6 +21,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/tier_reports.hpp"
+#include "basalt/core/profile_writer.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -103,8 +104,19 @@ public:
     // session_decode.cpp
     void turn_count(int n);
     void turn_report();
+    void report_cpu_wait();
+    uint64_t prev_wait_ns_ = 0;
+    int timed_windows_ = 0, timed_groups_ = 0;
+    bool time_joins_ = false;
+    double draft_capture_ms_ = 0.0;
+    // Returned proposals and the first confidence, before the policy picks the next verification width.
+    struct DraftStats {
+        int calls = 0, returned = 0, empty = 0, invalid = 0;
+        double first_sum = 0.0;
+    } draft_stats_;
 
     // DFLY HOOK: --spec sets the window (DeepSeek's rule: 0 or 1 is plain decode), and the drafter's calls (dfly.hpp)
+    double window_capture_ms() const override { return capture_ms_; }
     int max_window() const override { return std::clamp(m_.spec(), 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
@@ -153,6 +165,7 @@ public:
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
     // session.cpp
+    model::Result warm_prompt() override;
     model::Result prepare() override;
     bool drafter_init(std::string& e);
     bool ensure_slot_active(std::string& err);
@@ -181,6 +194,8 @@ public:
     }
     std::array<core::ExpertTier*, 2> tiers() const { return {tier_of(0), split_ ? tier_of(1) : nullptr}; }
     ExpertCounts expert_counts() const override;
+    void between_requests() override;
+    void end_serving() override;
     std::vector<CardExperts> experts_by_card() const override;
     double off_card_expert_share() const override;
     std::vector<CardKv> kv_by_card() const override;
@@ -197,6 +212,12 @@ public:
     int cell_format() const { return static_cast<int>(m_.cache_format()); }
     size_t ring_bytes() const { return (size_t) m_.ring_bytes(); }
     size_t raw_bytes() const { return (size_t) m_.raw_bytes(); }
+    // Derived state beside the indexer's two rings, deliberately outside both checkpoint regions.
+    uint8_t* hot_kv(int l) const {
+        if (!m_.flags().kv_host_vmm || g_.swa[(size_t) l]) return nullptr;
+        return reinterpret_cast<uint8_t*>(igate_[(size_t) l]) + ((raw_bytes() + 255) & ~size_t(255));
+    }
+    bool reset_hot_kv(std::string& err);
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
@@ -215,6 +236,7 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
 private:
+    core::ProfileWriter profile_writer_;
     // session_ops.cpp
     void* alloc(size_t bytes, bool& ok);
 
@@ -284,7 +306,7 @@ private:
     static constexpr int kDevMeta = 16;   // with kCells on a sliding-window layer: the row spans from pos_d_ on the card (capturable)
     static constexpr int kAttend = 32;    // the attention over the cells alone (a batch runs it per segment, between its graphs)
     static constexpr int kTail = 64;      // with kOutput: the output alone, the attention over the cells already run
-    bool attention_step(int l, int64_t pos0, int R, int step, std::string& err, int phases = kAll);
+    bool attention_step(int l, int64_t pos0, int R, int step, std::string& err, int phases = kAll, uint8_t* staged = nullptr);
 
     // The indexer of sparse layer `l` for R rows at pos0..: the rows of the keys and the pooled keys of the groups they
     // complete; for the rows with more pools than it keeps, its selection into icells_.
@@ -438,6 +460,7 @@ private:
     // ---- CUDA graphs of a decode window's layers: the stretches with no position in them, captured once per layer and row
     // count and replayed (the launches of a token were ~2,200 one by one, and the host's launch rate set the pace).
     std::vector<cudaGraphExec_t> gx_;   // [(R - 1) * n_layers * 3 + l * 3 + part]: this session's own windows' (its caches)
+    double capture_ms_ = 0.0;         // capture and instantiation only, excluding joins and graph replay
     bool graphs_ = false;               // this run_rows replays them (a decode window, no dumps, no picture)
     template <class Fn>
     bool replay(int l, int R, int part, Fn&& body, std::string& err) {
@@ -455,6 +478,7 @@ private:
             // instantiating can wait for the card, and any pending MoE group (CPU experts, peer, or file reads) leaves
             // the card spinning on its word: join it before capturing
             if (pend_.on && !join_moe(err)) return false;
+            const double start = now_ms();
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                 err = "cannot begin a graph capture";
                 return false;
@@ -467,6 +491,7 @@ private:
             const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
             const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&ex, g, 0) : ce;
             if (g) cudaGraphDestroy(g);
+            capture_ms_ += now_ms() - start;
             if (ci != cudaSuccess) {
                 ex = nullptr;
                 err = std::string("graph capture: ") + cudaGetErrorString(ci);
@@ -484,7 +509,7 @@ private:
     void moe_prompt_fp4(int l, int tl, int R, const kernels::NativeExpertLayout& lay, const uint8_t* const* ptrs, bool ringed);
     bool moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout& lay, std::string& err);
     void publish(int g0, int G);
-    bool await_ids(std::string& err);
+    bool await_ids(std::string& err, bool queued);
 
     // While a layer's weighted sum waits for the CPU's and the second card's rows, the card's memory idles once its own experts
     // are done: the next layer's two largest products, its attention gate and output (the head after the last layer), are read

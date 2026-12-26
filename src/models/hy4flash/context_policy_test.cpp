@@ -25,6 +25,25 @@ int main() {
     check(plan_context(8192, 1 << 20, 20 * gib, 12).context == 8192, "8K fits");
     check(plan_context(1 << 20, 1 << 20, 20 * gib, 12).context == (1 << 20), "1M accepted: only the first 32,768 positions are backed");
     check(!plan_context(1 << 20, 1 << 20, gib / 2, 12).error.empty(), "refused when the first positions do not fit");
+    check(!placement_error(0, true, false, true), "one card accepts host KV");
+    check(placement_error(0, true, false, false), "host KV refuses peer and split");
+    check(placement_error(1, false, false, true), "no partial resident prefix");
+    check(placement_error(0, true, true, true), "no automatic host spill");
+    check(!placement_error(0, false, false, false), "device KV keeps the multi-card modes");
+    for (auto row : {KvRow::Fp16, KvRow::Fp8, KvRow::Int8, KvRow::Nvfp4, KvRow::F32}) {
+        for (int64_t n : {4108, 14163, 131072, 253000, 1 << 20}) {
+            const uint64_t host = host_cache_bytes(n, 12, row, 1, 1);
+            check(context_bytes(n, 12, row, true) + host == context_bytes(n, 12, row),
+                  "moving rows leaves all indexer keys and scores on the card");
+            check(host_cache_bytes(n, 12, row, 2, 1) == 2 * host, "every slot has its own rows");
+        }
+    }
+    check(host_cache_bytes(1 << 20, 12, KvRow::Nvfp4, 1, 2 << 20) == (4992ull << 20), "host NVFP4 at 1M");
+    check(host_cache_bytes(1024, 12, KvRow::Nvfp4, 1, 2 << 20) == (24ull << 20), "host pages round per layer");
+    check(plan_context(1 << 20, 1 << 20, gib / 2, 12, KvRow::Fp16, true).context == 1 << 20,
+          "the first positions require only keys and workspace in VRAM");
+    check(stage_fits(128, 128, 416, 256 * 416), "an exact fit stages every row");
+    check(!stage_fits(128, 128, 416, 256 * 416 - 1), "short scratch reads mapped rows directly");
     // A layer split: each card only backs the sparse layers it runs, so the caller passes each card's own count.
     {
         const int total = 12, on_card0 = 5, on_card1 = total - on_card0;

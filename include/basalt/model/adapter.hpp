@@ -329,6 +329,8 @@ public:
     }
     /// Takes the memory the session will hold (expert tiers), so the first request does not wait for it.
     virtual Result prepare() { return {}; }
+    /// Optional startup read after reserving the checkpoints. Leave no history, active slot or learned traffic.
+    virtual Result warm_prompt() { return {}; }
     /// Called once on the first session when a request finishes with no slot still decoding.
     virtual void between_requests() {}
     /// Once on clean serving shutdown, after any split work has drained.

@@ -1,5 +1,7 @@
 // src/models/hy4flash/session_moe_prompt.cpp - Session prompt MoE: the fp4 and mmq paths, publishing and waiting for ids, read-ahead, expert groups and rows, and the joiner.
 #include "models/hy4flash/session_internal.hpp"
+#include "models/hy4flash/prompt_plan.hpp"
+#include "models/hy4flash/kernels/resident_plan.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -17,56 +19,62 @@ void Session::moe_prompt_fp4(int l, int tl, int R, const kernels::NativeExpertLa
     cudaMemcpyAsync(fp4_blobs_[slot], h_fp4_blobs_[slot], (size_t) NE * sizeof(unsigned long long), cudaMemcpyHostToDevice, st);
     cudaEventRecord(h_done_[slot], st);
 
-    const int64_t np = (int64_t) R * K;
-    const size_t out_b = ((size_t) np * std::max(F, L) * 2 + 255) & ~(size_t) 255;
-    const size_t a4h_b = (fp4::a4_bytes(np, 2 * F, NE) + 255) & ~(size_t) 255;
-    uint16_t* h16 = reinterpret_cast<uint16_t*>(pair_rows_);
-    void* a4h = (out_b + a4h_b <= pair_rows_bytes_)
-                    ? (reinterpret_cast<uint8_t*>(pair_rows_) + out_b)
-                    : reinterpret_cast<uint8_t*>(gu_);
-    void* a4x = h_;
+    // All steps consume the same pointer table. Sort and reduce locally, reusing scratch in stream order.
+    // The copy worker may recycle the ring slot only after the last down product has finished.
+    const int step = prompt_plan::launch_rows(m_.context(), R);
+    for (int off = 0; off < R; off += step) {
+        const int n = std::min(R - off, step);
+        const int64_t np = (int64_t) n * K;
+        const size_t out_b = ((size_t) np * std::max(F, L) * 2 + 255) & ~(size_t) 255;
+        const size_t a4h_b = (fp4::a4_bytes(np, 2 * F, NE) + 255) & ~(size_t) 255;
+        uint16_t* h16 = reinterpret_cast<uint16_t*>(pair_rows_);
+        void* a4h = (out_b + a4h_b <= pair_rows_bytes_)
+                        ? (reinterpret_cast<uint8_t*>(pair_rows_) + out_b)
+                        : reinterpret_cast<uint8_t*>(gu_);
+        void* a4x = h_;
 
-    fp4::quantize_tokens(xlat_, R, L, L, a4x, fp4_gsx_, st, /*two=*/true);
-    bk::moe_sort(ids_, R, K, NE, fp4_sort_scr_, fp4_bounds_, fp4_tok_, fp4_dst_, fp4_exp_, st);
-    fp4::plan_blocks(fp4_bounds_, NE, fp4_tile_off_, fp4_blk_off_, st);
+        fp4::quantize_tokens(xlat_ + (size_t) off * L, n, L, L, a4x, fp4_gsx_, st, /*two=*/true);
+        bk::moe_sort(ids_ + (size_t) off * K, n, K, NE, fp4_sort_scr_, fp4_bounds_, fp4_tok_, fp4_dst_, fp4_exp_, st);
+        fp4::plan_blocks(fp4_bounds_, NE, fp4_tile_off_, fp4_blk_off_, st);
 
-    fp4::Product gu;
-    gu.blobs = fp4_blobs_[slot];
-    gu.blk_off = fp4_blk_off_;
-    gu.blocks = fp4::max_blocks(np, NE);
-    gu.n = NE;
-    gu.w_rows = 2 * F;
-    gu.w_cols = L;
-    gu.a4 = a4x;
-    gu.gs = fp4_gsx_;
-    gu.bounds = fp4_bounds_;
-    gu.ids = fp4_tok_;
-    gu.tokens = R;
-    gu.swiglu = true;
-    gu.tail_off = (size_t) el.blob_bytes - 16;
-    gu.swiglu_limit = g_.clamp_exp[(size_t) l];
-    gu.dst_f16 = h16;
-    gu.ld_dst = F;
-    gu.two = true;
-    fp4::run(gu, st);
+        fp4::Product gu;
+        gu.blobs = fp4_blobs_[slot];
+        gu.blk_off = fp4_blk_off_;
+        gu.blocks = fp4::max_blocks(np, NE);
+        gu.n = NE;
+        gu.w_rows = 2 * F;
+        gu.w_cols = L;
+        gu.a4 = a4x;
+        gu.gs = fp4_gsx_;
+        gu.bounds = fp4_bounds_;
+        gu.ids = fp4_tok_;
+        gu.tokens = n;
+        gu.swiglu = true;
+        gu.tail_off = (size_t) el.blob_bytes - 16;
+        gu.swiglu_limit = g_.clamp_exp[(size_t) l];
+        gu.dst_f16 = h16;
+        gu.ld_dst = F;
+        gu.two = true;
+        fp4::run(gu, st);
 
-    fp4::quantize_f16(h16, fp4_bounds_, fp4_tile_off_, NE, a4h, fp4_gsh_, F, F, np, st);
+        fp4::quantize_f16(h16, fp4_bounds_, fp4_tile_off_, NE, a4h, fp4_gsh_, F, F, np, st);
 
-    fp4::Product dn = gu;
-    dn.swiglu = false;
-    dn.ids = nullptr;
-    dn.w_off = lay.down_off;
-    dn.w_rows = L;
-    dn.w_cols = F;
-    dn.a4 = a4h;
-    dn.gs = fp4_gsh_;
-    dn.tile_off = fp4_tile_off_;
-    dn.dst_f16 = h16;
-    dn.dst_ids = fp4_dst_;
-    dn.ld_dst = L;
-    fp4::run(dn, st);
+        fp4::Product dn = gu;
+        dn.swiglu = false;
+        dn.ids = nullptr;
+        dn.w_off = lay.down_off;
+        dn.w_rows = L;
+        dn.w_cols = F;
+        dn.a4 = a4h;
+        dn.gs = fp4_gsh_;
+        dn.tile_off = fp4_tile_off_;
+        dn.dst_f16 = h16;
+        dn.dst_ids = fp4_dst_;
+        dn.ld_dst = L;
+        fp4::run(dn, st);
 
-    weighted_sum_tokens_f16(h16, rw_, R, K, L, lat_out_, st);
+        weighted_sum_tokens_f16(h16, rw_ + (size_t) off * K, n, K, L, lat_out_ + (size_t) off * L, st);
+    }
     if (ringed) cudaEventRecord(ring_done_[slot], st);
     const double t2 = now_ms();
     t_issue_ms_ += t2 - t1;
@@ -102,6 +110,10 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             moe_prompt_fp4(l, tl, R, lay, ptrs, ringed);
             return true;
         }
+    }
+    if (m_.context() > prompt_plan::kLongContext && R > prompt_plan::kStep) {
+        err = "the long-context NVFP4 prompt requires a complete expert ring";
+        return false;
     }
     if (!mmq::fits(el.gu_type, 2 * F) || !mmq::fits(el.d_type, L)) {
         err = "the prompt MMQ path does not cover this layer's expert formats";
@@ -487,9 +499,10 @@ void Session::publish(int g0, int G) {
 }
 
 // The published ids have landed (the stream goes on meanwhile); a launch that failed never writes them.
-bool Session::await_ids(std::string& err) {
-    const volatile uint32_t* seq = h_words_;
-    if (*seq == sc_->seq_want) {
+bool Session::await_ids(std::string& err, bool queued) {
+    const volatile uint32_t* seq = queued ? &sc_->queue_host->ready : h_words_;
+    uint32_t& want = queued ? sc_->queue_seq : sc_->seq_want;
+    if (*seq == want) {
         std::atomic_thread_fence(std::memory_order_acquire);
         return true;
     }
@@ -497,7 +510,7 @@ bool Session::await_ids(std::string& err) {
     {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
         core::window_sync::HostSpin spin;
         for (int s = 0; s < (1 << 22); ++s) {
-            if (*seq == sc_->seq_want) {
+            if (*seq == want) {
                 std::atomic_thread_fence(std::memory_order_acquire);
                 return true;
             }
@@ -505,9 +518,9 @@ bool Session::await_ids(std::string& err) {
         }
     }
     core::window_sync::host_sync(stream_);
-    if (*seq == sc_->seq_want) return true;
+    if (*seq == want) return true;
     err = "the router's ids did not arrive";
-    sc_->seq_want = *seq;
+    want = *seq;
     return false;
 }
 
@@ -562,6 +575,7 @@ bool Session::moe_group(int l, int tl, const kernels::NativeExpertLayout& lay, i
 template <class Put>
 bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, int g0, int G, std::string& err) {
     using Plan = decltype(Put::plan);
+    const ExpertLayer& el = m_.pack().experts[(size_t) l];
     const int K = g_.n_used, L = g_.n_latent;
     if (G * K > Plan::kEntries) {
         err = "a window of " + std::to_string(G) + " rows exceeds the expert plan";
@@ -590,47 +604,142 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         if (!peer->arm(limited, h_x_, G, K, core::policy::peer_groups(G), err)) return false;
         pd.peer = peer;
     }
-    if (!await_ids(err)) return false;
+    // pump() has completed this layer's pending promotions. The ID producer
+    // and the Q8 activation are already queued on st. Only experts in this
+    // window may be read. lookup stamps those before fetch can claim a victim.
+    // Keep the short-window host planner. A wide window can amortize the mapped queue.
+    const bool early = sc_->queue_device && (size_t) tl < sc_->resident_host.size() &&
+                       G >= 5 && G <= kMaxWindow && G <= 8 && K == 16 && !peer && !tier_->peer() &&
+                       !split_ && !lossy_ && !big_bufs_ && !diag(l) && !tier_->reads_open() &&
+                       !tier_->tier_failed() && !tier_->keeping_for_prompt() && !tier_->spill().experts && bsegs_.size() <= 1 &&
+                       prompt_plan::grouped_fp4(g_, el);
+    if (early) {
+        // A physical remap can change pointers without changing slot IDs. The tier checks
+        // both. Only changed addresses travel to the GPU after the first visit.
+        ResidentMap& map = sc_->resident_host[(size_t) tl];
+        const uint8_t** table = sc_->resident_device + (size_t) tl * 512;
+        ResidentDelta delta{};
+        delta.n = tier_->resident_changes(tl, map.blob, delta.ids, 32);
+        if (delta.n > 32) {
+            put_words(&map, table, (int) (sizeof(map) / 4), st);
+            delta.n = 0;
+        } else {
+            for (int i = 0; i < delta.n; ++i) delta.values[i] = map.blob[delta.ids[i]];
+        }
+        auto* p = static_cast<Plan*>(ex_plan_);
+        dispatch_resident(table, delta, sc_->queue_device, ++sc_->queue_seq, ids_ + (size_t) g0 * K, G * K,
+                          p->ptr, p->start, p->ng, p->dst, p->tok, st);
+        kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) l], p->ptr, p->start, p->ng, p->dst, p->tok,
+                                               G * K, G * K, ex_xq_, ex_scr_, ex_rows_, st);
+        if (time_joins_) {
+            static thread_local bool seen = false;
+            if (!seen) basalt::log::info("basalt hy4flash", "persistent GPU expert table and mapped dispatch queue active");
+            seen = true;
+        }
+    }
+    if (!await_ids(err, early)) {
+        pd.on = false;
+        return false;
+    }
     // the window's distinct experts in the order they first appear, each with its entries in row order (start: their
     // ranges, CSR); -1 is an entry --route-tail-skip dropped (no rows)
     int32_t uniq[core::ExpertTier::kMaxK];
     int uidx[kLookupK], nu = 0;
-    if (slot_of_.size() != (size_t) g_.n_expert + 1) slot_of_.assign((size_t) g_.n_expert + 1, -1);
     int* start = pd.start;
-    for (int r = 0; r < G * K; ++r) {
-        const int32_t e = h_ids_[r];
-        if ((e < 0 && !(e == -1 && lossy_)) || e >= g_.n_expert) {
-            for (int u = 0; u < nu; ++u) slot_of_[(size_t) uniq[u] + 1] = -1;
-            err = "the router picked expert " + std::to_string(e);
+    if (early) {
+        const ExpertQueue& q = *sc_->queue_host;
+        nu = q.nu;
+        // The same stream published both activation and IDs before ringing this queue.
+        bool valid = h_words_[0] == sc_->seq_want && nu > 0 && nu <= G * K && q.start[0] == 0 && q.start[nu] == G * K;
+        for (int i = 0; valid && i < nu; ++i) {
+            valid = q.start[i] < q.start[i + 1] && q.start[i + 1] <= G * K && (unsigned) q.uniq[i] < 512;
+            for (int j = q.start[i]; valid && j < q.start[i + 1]; ++j) {
+                const int r = q.row[j];
+                valid = (unsigned) r < (unsigned) (G * K) && q.group[r] == i && h_ids_[r] == q.uniq[i] &&
+                        q.tok[j] == r / K && (j == q.start[i] || q.row[j - 1] < r);
+            }
+        }
+        if (!valid) {
+            cudaStreamSynchronize(st);
+            pd.on = false;
+            err = "invalid GPU expert queue";
             return false;
         }
-        int16_t& u = slot_of_[(size_t) e + 1];
-        if (u < 0) {
-            u = (int16_t) nu;
-            uniq[nu] = e;
-            start[++nu] = 0;
-        }
-        uidx[r] = u;
-        if (e != -1) ++start[u + 1];
-    }
-    start[0] = 0;
-    for (int u = 0; u < nu; ++u) {
-        slot_of_[(size_t) uniq[u] + 1] = -1;
-        start[u + 1] += start[u];
-    }
-    {
-        int fill[core::ExpertTier::kMaxK];
-        std::copy(start, start + nu, fill);
+        std::copy_n(q.uniq, nu, uniq);
+        std::copy_n(q.start, nu + 1, start);
+        std::copy_n(q.row, G * K, pd.row);
+        std::copy_n(q.tok, G * K, pd.tok);
+        std::copy_n(q.group, G * K, uidx);
+    } else {
+        if (slot_of_.size() != (size_t) g_.n_expert + 1) slot_of_.assign((size_t) g_.n_expert + 1, -1);
         for (int r = 0; r < G * K; ++r) {
-            if (h_ids_[r] == -1) continue;
-            const int j = fill[uidx[r]]++;
-            pd.tok[j] = r / K;
-            pd.row[j] = r;
+            const int32_t e = h_ids_[r];
+            if ((e < 0 && !(e == -1 && lossy_)) || e >= g_.n_expert) {
+                for (int u = 0; u < nu; ++u) slot_of_[(size_t) uniq[u] + 1] = -1;
+                err = "the router picked expert " + std::to_string(e);
+                return false;
+            }
+            int16_t& u = slot_of_[(size_t) e + 1];
+            if (u < 0) {
+                u = (int16_t) nu;
+                uniq[nu] = e;
+                start[++nu] = 0;
+            }
+            uidx[r] = u;
+            if (e != -1) ++start[u + 1];
+        }
+        start[0] = 0;
+        for (int u = 0; u < nu; ++u) {
+            slot_of_[(size_t) uniq[u] + 1] = -1;
+            start[u + 1] += start[u];
+        }
+        {
+            int fill[core::ExpertTier::kMaxK];
+            std::copy(start, start + nu, fill);
+            for (int r = 0; r < G * K; ++r) {
+                if (h_ids_[r] == -1) continue;
+                const int j = fill[uidx[r]]++;
+                pd.tok[j] = r / K;
+                pd.row[j] = r;
+            }
         }
     }
     core::ExpertTier::Lookup& lk = pd.lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk);
+    if (early) {
+        for (int i = 0; i < nu; ++i) {
+            if (sc_->queue_host->dev[i] != lk.dev[i]) {
+                cudaStreamSynchronize(st);
+                pd.on = false;
+                err = "GPU-first expert placement disagrees with the settled host tier";
+                return false;
+            }
+        }
+    }
+    // When three or more first touches would be stranded on the CPU, let the existing
+    // link policy consider the most reused one. Never promote it if the bus declines.
+    int extra = -1, cold = 0;
+    if (!peer && !tier_->peer() && !split_ && !big_bufs_ && G <= 4 && !lossy_ && !diag(l) &&
+        !tier_->reads_open() && !tier_->tier_failed() && !tier_->spill().experts && prompt_plan::grouped_fp4(g_, el)) {
+        for (int i = 0; i < nu; ++i) {
+            if (lk.dev[i] || lk.peer[i] || lk.again[i] || lk.dropped[i] || lk.reading[i]) continue;
+            ++cold;
+            if (extra < 0 || start[i + 1] - start[i] > start[extra + 1] - start[extra]) extra = i;
+        }
+    }
+    if (cold >= 3) lk.again[extra] = true;
+    core::ExpertTier::FetchBoundary boundary;
+    const bool split_fetch = !peer && !tier_->peer() && !split_ && !lossy_ && !big_bufs_ && !diag(l) &&
+                             !tier_->reads_open() && !tier_->spill().experts && G <= kMaxWindow && G <= 8 &&
+                             prompt_plan::grouped_fp4(g_, el);
+    const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start)
+                          : split_fetch ? tier_->fetch_split(tl, lk, boundary)
+                                        : tier_->fetch(tl, lk);
+    if (tier_->tier_failed()) {
+        err = "the expert tier could not complete the requested transfers";
+        return false;
+    }
+    if (cold >= 3) lk.again[extra] = false;
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
     if (peer) {
         int32_t kind[kLookupK] = {};
@@ -652,11 +761,12 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     if (pd.cpu) tier_->start_cpu_rows(tl, h_x_, lk, start, pd.tok, pd.row, h_rows_);
     // the card's share: the experts its slots hold, then the fetched ones once their copies landed; the plans travel in
     // kernel parameters, in stream order
-    const auto make_plan = [&](Plan& p, bool fetched, int& ne) {
+    const auto make_plan = [&](Plan& p, bool fetched, int& ne, int last = -1, bool tail = false) {
         int ng = 0;
         ne = 0;
         for (int i = 0; i < nu; ++i) {
             if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+            if (last >= 0 && (i == last) != tail) continue;
             p.ptr[ng] = (unsigned long long) lk.dev[i];
             p.start[ng] = ne;
             for (int j = start[i]; j < start[i + 1]; ++j) {
@@ -680,14 +790,43 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     const int nhits = make_plan(put.plan, false, ne);
     for (int r = 0; r < G * K; ++r)
         put.rows[r] = (unsigned long long) (lk.dev[uidx[r]]       ? ex_rows_ + (size_t) r * L
-                                            : lk.dropped[uidx[r]] ? tier_->zero_row()
-                                                                  : d_rows_ + (size_t) r * L);
-    put_words(&put, ex_plan_, (int) ((offsetof(Put, rows) + (size_t) G * K * 8) / 4), st);
-    if (nhits) launch(ex_plan_, nhits, ne);
+                                              : lk.dropped[uidx[r]] ? tier_->zero_row()
+                                                                    : d_rows_ + (size_t) r * L);
+    if (early) {
+        // The original entry order and destination table are mandatory for
+        // weighted_sum_window. Fetched hits still run later on the same stream.
+        put_words(put.rows, (uint8_t*) ex_plan_ + offsetof(Put, rows), G * K * 2, st);
+    } else {
+        const int nhits = make_plan(put.plan, false, ne);
+        put_words(&put, ex_plan_, (int) ((offsetof(Put, rows) + (size_t) G * K * 8) / 4), st);
+        if (nhits) launch(ex_plan_, nhits, ne);
+    }
     if (pd.word) read_ahead(l, pd.word, st);
     if (n_fetched) {
         Plan& p2 = put.plan;   // put_words copied the first plan into its launch's parameters
-        const int ng = make_plan(p2, true, ne);
+        // Direct fetches of at least three experts can start work on all but the last
+        // while that final copy is in flight. Both groups write their original rows.
+        // Plan and scratch reuse are ordered on st. The final wait still covers all copies.
+        if (boundary.prefix) {
+            const int count = make_plan(p2, true, ne, boundary.last);
+            if (count != n_fetched - 1 || !ne || (unsigned) boundary.last >= (unsigned) nu ||
+                !lk.fetched[boundary.last] || !lk.dev[boundary.last]) {
+                err = "inconsistent prefix of fetched experts";
+                return false;
+            }
+            put_words(&p2, ex_plan2_, (int) (sizeof(Plan) / 4), st);
+            if (const cudaError_t rc = cudaStreamWaitEvent(st, boundary.prefix, 0); rc != cudaSuccess) {
+                err = std::string("waiting for expert prefix: ") + cudaGetErrorString(rc);
+                return false;
+            }
+            launch(ex_plan2_, count, ne);
+            if (time_joins_) {
+                static thread_local bool logged = false;
+                if (!logged) basalt::log::info("basalt hy4flash", "overlapping fetched experts with the last copy");
+                logged = true;
+            }
+        }
+        const int ng = make_plan(p2, true, ne, boundary.last, true);
         if (!tier_->await_fetch(st, err)) return false;
         put_words(&p2, ex_plan2_, (int) (sizeof(Plan) / 4), st);
         launch(ex_plan2_, ng, ne);
@@ -695,7 +834,11 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     }
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
-    if (pd.word) wait_word_mark(d_words_ + 1, pd.word, ra_mark_, st);
+    if (pd.word) {
+        const bool timed = time_joins_ && pd.cpu && !peer && !pd.reading;
+        if (timed) ++timed_groups_;
+        wait_word_mark(d_words_ + 1, pd.word, ra_mark_, st, timed ? (uint64_t*) (ra_mark_ + 2) : nullptr);
+    }
     const float* const* rows = (const float* const*) ((uint8_t*) ex_plan_ + offsetof(Put, rows));
     weighted_sum_window(rows, rw_ + (size_t) g0 * K, G, K, L, lat_out_ + (size_t) g0 * L, st);
     if (!pd.reading) {

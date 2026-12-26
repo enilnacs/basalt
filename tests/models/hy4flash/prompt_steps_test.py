@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from check_lossless import guard
+
 ROWS = 4500
 KL_MAX = 0.01
 
@@ -40,29 +42,48 @@ def main() -> int:
     parser.add_argument("--engine", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--vocab", type=int, default=120832)
+    parser.add_argument("--long-nvfp4", action="store_true",
+                        help="compare four steps per expert ring fill to the previous 8K policy on the 1M-context Hy4.1 NVFP4 pack")
     args = parser.parse_args()
+    # The last token is decoded separately. Exercise four steps followed by three steps with a partial tail.
+    count, step, context = (56481, 8192, 1048576) if args.long_nvfp4 else (ROWS, 1024, 5120)
+    opts = ["--kv", "nvfp4"] if args.long_nvfp4 else []
     if not Path(args.model).is_file():
         print("SKIP: model pack unavailable")
         return 77
     with tempfile.TemporaryDirectory(prefix="basalt-hy4-steps-") as temp:
         ids = Path(temp) / "prompt.ids"
-        ids.write_text(",".join(map(str, tokens(ROWS))) + "\n")
+        ids.write_text(",".join(map(str, tokens(count))) + "\n")
         rows = {}
-        for name, extra in (("one chunk", []), ("1,024-row chunks", ["--diag-rows", "1024"])):
-            out = Path(temp) / (name.split()[0] + ".f32")
+        for name, extra in (("auto", []), ("fixed", ["--diag-rows", str(step)])):
+            out = Path(temp) / (name + ".f32")
             cmd = [str(Path(args.engine).resolve()), "--model", str(Path(args.model).resolve()), "--tokens-file", str(ids),
-                   "--max-new", "1", "--temperature", "0", "--max-context", "5120", "--spec", "0",
-                   "--diag-logits", str(out), *extra]
+                   "--max-new", "1", "--temperature", "0", "--max-context", str(context), "--spec", "0",
+                   "--diag-logits", str(out), *opts, *extra]
+            guard(cmd)
             run = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
             if run.returncode != 0:
                 print(run.stderr[-3000:], file=sys.stderr)
                 raise AssertionError(f"{name}: the engine exited with {run.returncode}")
+            if args.long_nvfp4:
+                chunks, capacity = (2, 32768) if name == "auto" else (7, 8192)
+                expected = f"prompt: {count - 1} rows in {chunks} chunks (capacity {capacity})"
+                if expected not in run.stderr:
+                    observed = next((line.strip() for line in run.stderr.splitlines() if "chunks (capacity " in line),
+                                    "no plan logged (check free VRAM, the NVFP4 pack and RAM placement)")
+                    print(f"FAIL: {name} expected {expected}, got {observed}", file=sys.stderr)
+                    return 1
             rows[name] = last_row(out, args.vocab)
-    a, b = rows["1,024-row chunks"], rows["one chunk"]
+            if not all(map(math.isfinite, rows[name])):
+                raise AssertionError(f"{name}: non-finite logits")
+    a, b = rows["fixed"], rows["auto"]
     la, lb = log_softmax(a), log_softmax(b)
     kl = sum(math.exp(p) * (p - q) for p, q in zip(la, lb))
     top_a, top_b = a.index(max(a)), b.index(max(b))
-    print(f"KL(1,024-row chunks || one chunk) {kl:.6f}, top-1 {top_a} / {top_b}")
+    print(f"KL({step:,}-row chunks || auto) {kl:.6f}, top-1 {top_a} / {top_b}")
+    if args.long_nvfp4 and a != b:
+        print(f"FAIL: sharing weights changed logits, max absolute error {max(abs(x - y) for x, y in zip(a, b))}")
+        return 1
     if kl > KL_MAX or top_a != top_b:
         print(f"FAIL: the prompt's cut changes its logits (KL limit {KL_MAX})")
         return 1

@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_prompt.cpp - Session prompt path: open and release, chunks, images, embeddings, and the turn report.
 #include "models/hy4flash/session_internal.hpp"
+#include "models/hy4flash/prompt_plan.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -60,7 +61,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     } else {
         // 32k chunks at up to 128k tokens; above that the attention inside a chunk is the cost, and above
         // 262,144 per slot a ~15k-row chunk faults in the NVFP4 moe-down launch (8k there).
-        const int cap = m_.context() > 262144 ? 8192 : (total > 131072 ? 16384 : kMaxChunk);
+        const int cap = m_.context() > prompt_plan::kLongContext ? prompt_plan::kStep : (total > 131072 ? 16384 : kMaxChunk);
         while (want < total && want < cap) want *= 2;
         want = std::min(want, cap);
     }
@@ -79,17 +80,17 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         }
     }
     const bool ringed = total >= kRingRows && tier_ && !ring_;
-    const int rcap = ringed ? ring_target_cap(want) : 0;
     // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
     // (the ring stages those card to card, and the first turn after the prompt finds them); all of them when that is not enough
-    if (tier_ && tier_->partial_lend()) {
+    auto try_lend = [&](int R) {
+        const int rcap = ringed ? ring_target_cap(R) : 0;
         Bufs probe;
         uint64_t need = 0;
         std::string e;
-        make_bufs(probe, want, e, &need);
+        make_bufs(probe, R, e, &need);
         if (ringed) need += expert_ring_bytes(rcap);
-        if ((tier_->lend(need) && make_bufs(big_, want, e)) ||
-            (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, want, e))) {
+        if ((tier_->lend(need) && make_bufs(big_, R, e)) ||
+            (tier_->lend(need + kExpertLendSegment) && make_bufs(big_, R, e))) {
             if (!ringed || ring_open(rcap, false) ||
                 (tier_->lend(expert_ring_bytes(rcap) + kExpertLendSegment) && ring_open(rcap, false))) {
                 use(big_);
@@ -97,6 +98,21 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
             }
             big_.release();
         }
+        return false;
+    };
+    if (tier_ && tier_->partial_lend()) {
+        // A full single-card ring covers all the grouped FP4 experts. Read its RAM weights once for up to four
+        // 8K steps. If the larger row buffers cannot coexist with the full ring, retry the usual 8K plan
+        // before considering a smaller ring, an unringed chunk or lending the tier in full.
+        if (ringed && !split_ && !floor_R && !max_rows && !m_.diag_rows() && !tier_->peer() &&
+            m_.context() > prompt_plan::kLongContext && total >= prompt_plan::kStep + kRingRows &&
+            !tier_->all_on_main() && basalt::prefill::mmq::built() && prompt_plan::grouped_pack(g_, m_.pack().experts) &&
+            !tier_->spill().experts) {
+            static_assert(prompt_plan::kWide <= kMaxChunk);
+            for (int R = prompt_plan::preferred_rows(total, kRingRows); R > prompt_plan::kStep; R /= 2)
+                if (try_lend(R)) return true;
+        }
+        if (try_lend(want)) return true;
     }
     if (tier_) tier_->lend_all();
     // Prefer a large ringed chunk (>= 8192 rows) over an unringed larger chunk, without shrinking to tiny chunks
@@ -232,6 +248,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (need > backed_ && !ensure_positions(need, err))
             return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
     }
+    if (!reset_hot_kv(err)) return {model::Status::Error, "hy4flash: " + err};
     if (!open_prompt_both(std::max(r.total_tokens, r.n_tokens), err)) return {model::Status::Error, "hy4flash: " + err};
     if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
     const int chunk = m_.diag_rows() > 0 ? std::min(rows_, m_.diag_rows()) : rows_;
@@ -251,15 +268,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         ~LiveGuard() { live = nullptr; t0 = 0; n = 0; }
     } live_guard{prefill_live_, prefill_t0_, prefill_n_};
     prefill_live_ = r.live ? &r.live : nullptr;
-    for (int t0 = 0; t0 < r.n_tokens; t0 += chunk) {
+    const bool shared_steps = m_.context() > prompt_plan::kLongContext && chunk > prompt_plan::kStep;
+    int chunks = 0, completed = 0;
+    for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
-        const int n = std::min(chunk, r.n_tokens - t0);
+        const int n = prompt_plan::chunk_rows(chunk, r.n_tokens - t0, kRingRows, shared_steps);
         prefill_t0_ = t0;
         prefill_n_ = n;
-        if (t0 + chunk < r.n_tokens) {
-            next_chunk_pos0_ = r.pos + t0 + chunk;
-            next_chunk_R_ = std::min(chunk, r.n_tokens - (t0 + chunk));
-            next_chunk_toks_ = r.tokens + t0 + chunk;
+        if (t0 + n < r.n_tokens) {
+            next_chunk_pos0_ = r.pos + t0 + n;
+            next_chunk_R_ = prompt_plan::chunk_rows(chunk, r.n_tokens - (t0 + n), kRingRows, shared_steps);
+            next_chunk_toks_ = r.tokens + t0 + n;
         } else {
             next_chunk_pos0_ = 0;
             next_chunk_R_ = 0;
@@ -276,8 +295,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!split_) cudaStreamSynchronize(stream_);
             r.progress(t0 + n);
         }
+        t0 += n;
+        ++chunks;
+        completed = t0;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the prompt failed"};
+    if (shared_steps || m_.diag_rows())
+        basalt::log::info("basalt hy4flash", "prompt: %d rows in %d chunks (capacity %d)", completed, chunks, chunk);
     cells_valid_ = (int64_t) hist_.size();
     if (!r.more) release_prompt();
     return {};
@@ -340,10 +364,12 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     img_nx_ = grid.nx;
     std::string err;
     if (!ensure_slot_active(err)) return {model::Status::Error, "hy4flash: " + err};
+    if (!reset_hot_kv(err)) return {model::Status::Error, "hy4flash: " + err};
     if (!open_prompt_both(n_rows, err)) return {model::Status::Error, "hy4flash: " + err};
     const std::vector<int32_t> dead((size_t) rows_, -1);
-    for (int at = 0; at < n_rows; at += rows_) {
-        const int n = std::min(rows_, n_rows - at);
+    const bool shared_steps = m_.context() > prompt_plan::kLongContext && rows_ > prompt_plan::kStep;
+    for (int at = 0; at < n_rows;) {
+        const int n = prompt_plan::chunk_rows(rows_, n_rows - at, kRingRows, shared_steps);
         emb_rows_ = rows + (size_t) at * (size_t) g_.n_embd;
         img_j_ = at;
         const bool ok = run_rows(dead.data(), n, pos + at, 0, err);
@@ -351,6 +377,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         core::progress_beat();
         if (!ok && grow_failed_) return {model::Status::Refused, "hy4flash: " + err};
         if (!ok) return {model::Status::Error, "hy4flash: " + err};
+        at += n;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the image rows failed"};
     cells_valid_ = pos + n_rows;

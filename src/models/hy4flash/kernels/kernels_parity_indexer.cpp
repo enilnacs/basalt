@@ -249,7 +249,58 @@ void bench_indexer_batch() {
     cudaStreamDestroy(st);
 }
 
+// Exercise swap distances either side of a warp, the 1,024-index limit, and both sides of
+// the 4,096-candidate cutoff. The odd row stride also tests unaligned score addresses.
+static void test_select_boundaries() {
+    constexpr int NP = 5201, P = 4;
+    const std::vector<int> ties = {1, 2, 15, 16, 17, 31, 32, 33, 511, 512, 513, 1023, 1024, 1025, 4096, 4097};
+    const int rows = (int) ties.size() + 1;
+    std::mt19937 gen(88);
+    bool ok = true;
+    for (int k : {1, 15, 16, 17, 31, 32, 33, 255, 511, 512, 513, 1023, 1024, 1025}) {
+        const int cs = k * P + 8;
+        std::vector<float> scores((size_t) rows * NP, -4.f);
+        std::vector<int32_t> meta, ref((size_t) rows * cs, -1);
+        for (int r = 0; r < rows - 1; ++r) {
+            const int n = NP - r, tie_n = ties[(size_t) r], tail_n = r % (P + 1);
+            const int above = k - std::min(k, (tie_n + 1) / 2);
+            const float cut = r % 2 ? -1.125f : 1.125f;
+            float* row = scores.data() + (size_t) r * NP;
+            std::fill_n(row, above, 4.f);
+            std::fill_n(row + above, tie_n, cut);
+            if (tie_n < 4096) {
+                if (above) row[above - 1] = std::nextafter(cut, 4.f);
+                row[above + tie_n] = std::nextafter(cut, -4.f);
+            }
+            std::shuffle(row, row + n, gen);
+            meta.insert(meta.end(), {n, n * P, tail_n});
+            std::vector<int> order(n);
+            for (int i = 0; i < n; ++i) order[(size_t) i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return row[x] > row[y]; });
+            std::sort(order.begin(), order.begin() + k);
+            int32_t* out = ref.data() + (size_t) r * cs;
+            for (int i = 0; i < k * P; ++i) out[i] = order[(size_t) (i / P)] * P + i % P;
+            for (int j = 0; j < tail_n; ++j) out[k * P + j] = n * P + j;
+        }
+        meta.insert(meta.end(), {k, k * P, 1});   // attends every cell, no output expected
+        float* ds = dev(scores);
+        int32_t *dm = dev(meta), *dc = dev(std::vector<int32_t>(ref.size(), -1));
+        idx_select_rows(ds, NP, dm, rows, k, P, dc, cs, nullptr);
+        const auto got = host(dc, ref.size());
+        if (got != ref) {
+            const auto at = std::mismatch(got.begin(), got.end(), ref.begin()).first - got.begin();
+            std::printf("idx_select k=%d row=%d cell=%d: %d vs %d\n", k, (int) at / cs, (int) at % cs,
+                        got[(size_t) at], ref[(size_t) at]);
+            ok = false;
+        }
+        cudaFree(ds); cudaFree(dm); cudaFree(dc);
+    }
+    std::printf("%-30s %s\n", "idx_select warp and tie cuts", ok ? "equal" : "FAIL");
+    failures += !ok;
+}
+
 void test_select_long() {
+    test_select_boundaries();
     const int NP = 262144, K = 511, P = 4, tail_n = 2;
     std::vector<int> counts = {NP, NP - 77, 3000, 513};
     for (int ties = 0; ties < 3; ++ties) {

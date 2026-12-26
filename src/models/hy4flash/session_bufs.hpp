@@ -4,6 +4,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "models/hy4flash/kernels/resident_plan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -113,6 +114,11 @@ struct Scratch {
     int32_t *h_ids = nullptr, *d_ids = nullptr;
     uint32_t *h_words = nullptr, *d_words = nullptr;
     uint32_t seq_want = 0, join_seq = 0;
+    // One producer, one consumer. join_moe completes the previous group before reuse.
+    ExpertQueue *queue_host = nullptr, *queue_device = nullptr;
+    uint32_t queue_seq = 0;
+    const uint8_t** resident_device = nullptr;
+    std::vector<ResidentMap> resident_host;
     // the mapped staging of a prompt chunk's small inputs (prompts read one at a time)
     int32_t *stage_h = nullptr, *stage_d = nullptr;
     size_t stage_at = 0;

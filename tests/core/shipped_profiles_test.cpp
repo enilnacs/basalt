@@ -5,6 +5,7 @@
 // range that reaches outside the profile. ctest passes the repo's data/profiles as the first argument.
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/profile_writer.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -94,6 +95,72 @@ void check_split(const std::string& dir, const std::string& file, int total_laye
     check(!build_expert_rank(pairs, total_layers, cut, total_layers, n_expert, bad, berr) && !berr.empty(),
           (file + ": a slice past the profile's last layer is refused").c_str());
 }
+// Two tiers retain consecutive slices of the startup order. Use the real profile reader and writer.
+void check_learned(const std::string& dir, const std::string& model) {
+    using namespace basalt::core;
+    using Pair = std::pair<int32_t, int32_t>;
+    struct Tier {
+        std::vector<Pair> ranking;
+        int64_t count = 0;
+        int64_t lookups() const { return count; }
+        int64_t offloaded() const { return 0; }
+        void append_profile(std::vector<Pair>& out) const { out.insert(out.end(), ranking.begin(), ranking.end()); }
+    } left, right;
+    struct Shared { Tier* tier; };
+    struct Model {
+        Shared halves[2];
+        int cards() const { return 2; }
+        Shared shared_tier(int i) const { return halves[i]; }
+    } split{{{&left}, {&right}}};
+    struct Options {
+        std::string expert_profile_save;
+        double expert_profile_save_min;
+        std::vector<std::string> paths;
+    } opt{"", 0, {model}};
+    const std::string path = dir + "/learned.prof";
+    std::vector<Pair> want, back;
+    std::string err;
+    int64_t slots = 0;
+    if (!read_expert_profile(FileRange(model), 41, 512, want, slots, err) || want.size() != 41 * 512) {
+        check(false, "complete Hy4 routing profile");
+        return;
+    }
+    for (auto p : want) (p.first < 21 ? left : right).ranking.push_back(p);
+    std::swap(left.ranking.front(), left.ranking.back());
+    want = left.ranking;
+    want.insert(want.end(), right.ranking.begin(), right.ranking.end());
+    ProfileWriter writer;
+    writer.save(split, opt, 41, 512, true);
+    opt.expert_profile_save = path;
+    writer.save(split, opt, 41, 512, true);
+    check(!std::filesystem::exists(path), "no lookups leave no profile");
+    right.count++;
+    writer.save(split, opt, 41, 512, false);
+    check(!std::filesystem::exists(path), "zero interval waits for exit");
+    writer.save(split, opt, 42, 512, true);
+    check(!std::filesystem::exists(path), "dense prefix cannot be saved as an expert layer");
+    writer.save(split, opt, 41, 512, true);
+    const auto reload = [&] { return read_expert_profile(FileRange(path), 41, 512, back, slots, err); };
+    check(reload() && back == want && slots == 20992, "split profile survives restart");
+    std::swap(left.ranking.front(), left.ranking.back());
+    writer.save(split, opt, 41, 512, true);
+    check(reload() && back == want, "unchanged lookup count skips write");
+    left.count++;
+    opt.expert_profile_save_min = 1e-12;
+    writer.save(split, opt, 41, 512, false);
+    check(reload() && back.front() == left.ranking.front(), "periodic save includes lookups from either card");
+    std::filesystem::resize_file(path, 21);
+    check(!reload(), "truncated ranked list refused");
+    left.count++;
+    writer.save(split, opt, 41, 512, true);
+    {
+        std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(20);
+        const uint32_t invalid = UINT32_MAX;
+        f.write(reinterpret_cast<const char*>(&invalid), sizeof invalid);
+    }
+    check(!reload(), "invalid pair refused");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -117,6 +184,7 @@ int main(int argc, char** argv) {
     { std::ofstream f(dir + "/m-1x2-dspark.prof", std::ios::binary); }
     check(has(missing_shipped_profile(dir, {"m-1x2-dspark.prof"}), "m-1x2-dspark.prof"), "an empty profile is refused");
 
+    if (argc > 1) check_learned(dir, std::string(argv[1]) + "/hy4flash-42x512.prof");
     fs::remove_all(root);
 
     // the per-card slices of --gpu-mode split, against the profiles the repo ships (ctest names the folder)

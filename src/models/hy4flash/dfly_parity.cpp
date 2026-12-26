@@ -650,6 +650,9 @@ void test_block(bool lc) {
         return true;
     };
     auto run = DflyRunner::create(env, err);
+    env.graphs = false;   // an independent direct reference with the same weights
+    auto direct = lc ? DflyRunner::create(env, err) : nullptr;
+    CHECK(!lc || direct);
     cudaStream_t st = nullptr;   // the block pass's MMVQ runs on an explicit stream, as the session's does
     CHECK(cudaStreamCreate(&st) == cudaSuccess);
     CHECK(run != nullptr);
@@ -663,6 +666,7 @@ void test_block(bool lc) {
         CHECK(reads == (n == 1 ? 2 : 1));  // only the first block fetches the mask
         if (!began) std::printf("begin: %s\n", err.c_str());
         CHECK(began);
+        CHECK(run->capture_ms() == 0.0);   // first use warms this width
         int32_t ids[kDflyMaxDrafts];
         float conf[kDflyMaxDrafts];
         int made = 0, issued = 0;
@@ -678,6 +682,7 @@ void test_block(bool lc) {
         // The accepted prefix and all requested confidence values must be bit-identical.
         {
             CHECK(run->begin(anchor, pos, n, *tap, 0, caches.data(), st, err));
+            CHECK(lc ? run->capture_ms() > 0.0 : run->capture_ms() == 0.0);
             int32_t ids2[kDflyMaxDrafts];
             ids2[n - 1] = -1;
             float conf2[kDflyMaxDrafts];
@@ -862,6 +867,78 @@ void test_block(bool lc) {
         // over the block's later rows (7e-4 at three, 1.2e-2 at five). The screened picks must still agree.
         CHECK(worst_conf < 3e-2);
         CHECK(checked >= n - 1);
+
+        // Change the anchor, the tapped row, both cache pointers, selection count, context and rotary position.
+        // The replay must read the new inputs and its block, confidences and greedy picks must match direct launches.
+        if (lc && direct) {
+            const int row = 1, next = pos + n + 1;
+            tap->hidden(row, dhid, st);
+            tap->selection(4, row, dcells, (int) cells.size() - n, st);
+            tap->selection(6, row, nullptr, -1, st);
+            std::swap(caches[0], caches[1]);
+            std::vector<float> block((size_t) n * E), baseline(block.size());
+            int32_t replay_ids[kDflyMaxDrafts]{}, direct_ids[kDflyMaxDrafts]{};
+            float replay_conf[kDflyMaxDrafts]{}, direct_conf[kDflyMaxDrafts]{};
+            auto evaluate = [&](DflyRunner& runner, std::vector<float>& z, int32_t* tok, float* prob) {
+                if (!runner.begin(anchor + n, next, n, *tap, row, caches.data(), st, err, next - 1)) return false;
+                CHECK(runner.capture_ms() == 0.0);
+                runner.copy_block(z.data(), n, st);
+                int count = 0;
+                return runner.finish(tok, prob, count, st, err) && count == n;
+            };
+            CHECK(evaluate(*run, block, replay_ids, replay_conf));
+            CHECK(evaluate(*direct, baseline, direct_ids, direct_conf));
+            CHECK(!std::memcmp(block.data(), baseline.data(), block.size() * sizeof(float)));
+            CHECK(std::equal(replay_ids, replay_ids + n, direct_ids));
+            CHECK(!std::memcmp(replay_conf, direct_conf, n * sizeof(float)));
+        }
+    }
+    if (lc) {
+        // Sparse taps may point at old cells even at long positions. Keep only the rows the test selects.
+        // The first block is direct, the second captures, the third replays at a new rotary position.
+        env.row = KvRow::Nvfp4;
+        env.graphs = true;
+        auto replay = DflyRunner::create(env, err);
+        env.graphs = false;
+        auto reference = DflyRunner::create(env, err);
+        CHECK(replay && reference);
+        const int stride = kv_row_bytes(env.row);
+        std::vector<uint8_t> rows((size_t) ctx_rows * stride);
+        for (int i = 0; i < ctx_rows; ++i) {
+            uint8_t* dst = rows.data() + (size_t) i * stride;
+            for (int k = 0; k < 256; ++k) dst[k] = (uint8_t) rng();
+            std::fill_n(dst + 256, 32, uint8_t{0x30});
+            for (int k = 0; k < 64; ++k) {
+                const uint16_t value = to_bf16(gauss(1.f));
+                std::memcpy(dst + 288 + k * 2, &value, 2);
+            }
+        }
+        auto* packed = upload(rows);
+        const void* sources[] = {packed, packed};
+        int turn = 0;
+        if (replay && reference) for (int position : {4108, 14163, 131072}) {
+            tap->begin_window(position - 1);
+            tap->hidden(0, dhid, st);
+            tap->selection(4, 0, dcells, 18 + turn, st);
+            tap->selection(6, 0, dcells + 2, 27 - turn, st);
+            constexpr int n = kDflyMaxDrafts;
+            std::vector<float> z((size_t) n * E), baseline(z.size());
+            int32_t ids[2][n]{};
+            float conf[2][n]{};
+            for (int j = 0; j < 2; ++j) {
+                auto& runner = j == 0 ? replay : reference;
+                CHECK(runner->begin(52 + turn, position, n, *tap, 0, sources, st, err));
+                CHECK((runner->capture_ms() > 0.0) == (j == 0 && turn == 1));
+                runner->copy_block(j == 0 ? z.data() : baseline.data(), n, st);
+                int made = 0;
+                CHECK(runner->finish(ids[j], conf[j], made, st, err) && made == n);
+            }
+            CHECK(!std::memcmp(z.data(), baseline.data(), z.size() * sizeof(float)));
+            CHECK(!std::memcmp(ids[0], ids[1], sizeof ids[0]));
+            CHECK(!std::memcmp(conf[0], conf[1], sizeof conf[0]));
+            ++turn;
+        }
+        cudaFree(packed);
     }
     cudaStreamDestroy(st);
     cudaDeviceSynchronize();

@@ -225,6 +225,36 @@ void test_prompt_vs_decode_nvfp4() {
     };
     cudaStreamSynchronize(st);
     const std::vector<float> want = host(dec, (size_t) R * L);
+    // The final PCIe transfer need not be the last expert in router order.
+    // Run both subplans on shared scratch and scatter to the original destination rows.
+    for (int last = 0; last < NE; ++last) {
+        cudaMemsetAsync(dec, 0xff, (size_t) R * L * sizeof(float), st);
+        for (int tail = 0; tail < 2; ++tail) {
+            std::vector<unsigned long long> ptr;
+            std::vector<int32_t> off{0}, rows;
+            for (int e = 0; e < NE; ++e) {
+                if ((e == last) != (tail != 0)) continue;
+                ptr.push_back(gp[e]);
+                for (int j = bounds[e]; j < bounds[e + 1]; ++j) rows.push_back(j);
+                off.push_back((int32_t) rows.size());
+            }
+            std::vector<int32_t> groups{(int32_t) ptr.size(), (int32_t) rows.size(), 0, 0};
+            auto* dp = dev(ptr);
+            auto* ds = dev(off);
+            auto* dr = dev(rows);
+            auto* dg = dev(groups);
+            bk::native_expert_grouped_clamped(lay, limit, dp, ds, dg, dr, dr, groups[0], groups[1], x8, scr, dec, st);
+            failures += cudaStreamSynchronize(st) != cudaSuccess;
+            cudaFree(dp);
+            cudaFree(ds);
+            cudaFree(dr);
+            cudaFree(dg);
+        }
+        const auto part = host(dec, (size_t) R * L);
+        const bool equal = std::memcmp(want.data(), part.data(), want.size() * sizeof(float)) == 0;
+        std::printf("NVFP4 fetch overlap last=%d bitwise %s\n", last, equal ? "ok" : "FAIL");
+        failures += !equal;
+    }
     const std::vector<double> ref(want.begin(), want.end());
     const std::vector<float> got = chain(&tails);
     report(label, got, ref, 3e-2);

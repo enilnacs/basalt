@@ -1,5 +1,7 @@
 // src/models/hy4flash/session_attention.cpp - Session attention, its single step and the indexer.
 #include "models/hy4flash/session_internal.hpp"
+#include "models/hy4flash/host_window.hpp"
+#include "models/hy4flash/kvroll.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -24,12 +26,42 @@ bool Session::attention(int l, int64_t pos0, int R, std::string& err, bool fuse_
     float *xn0 = xn_, *at0 = attn_;
     const int E = g_.n_embd;
     const int phases = fuse_hc ? (kAll | kRaw) : kAll;
+    // One prompt, one layer. Its FFN output buffer is idle through attention on this stream. Stage the prefix once
+    // across all attention steps and publish just the new rows before the FFN can reuse the buffer. Graphs, batches
+    // and larger prefixes continue to use the stable host mapping directly.
+    uint8_t* staged = nullptr;
+    const auto copy_rows = [&](uint8_t* dst, const uint8_t* src, int64_t at, int64_t count) {
+        const size_t offset = (size_t) at * sparse_row_bytes();
+        const auto status = cudaMemcpyAsync(dst + offset, src + offset, (size_t) count * sparse_row_bytes(), cudaMemcpyDefault, stream_);
+        if (status == cudaSuccess) return true;
+        err = std::string("host KV prompt transfer: ") + cudaGetErrorString(status);
+        return false;
+    };
+    if (m_.flags().kv_host_vmm && !g_.swa[(size_t) l] && big_bufs_ && !win(R) && !diag(l) &&
+        ctxp::stage_fits(pos0, R, sparse_row_bytes(), pair_rows_bytes_)) {
+        staged = reinterpret_cast<uint8_t*>(pair_rows_);
+        // The old prefix and this chunk's new KV rows are disjoint. Like Nano's
+        // stage_kv_begin, let the copy run beside query preparation and the indexer.
+        // Re-record the event after the copy. The first wait snapshots its earlier record.
+        if (pos0) {
+            cudaError_t rc = cudaEventRecord(ra_ev_, stream_);
+            if (rc == cudaSuccess) rc = cudaStreamWaitEvent(ra_st_, ra_ev_, 0);
+            if (rc == cudaSuccess) rc = cudaMemcpyAsync(staged, cache_[(size_t) l],
+                (size_t) pos0 * sparse_row_bytes(), cudaMemcpyDefault, ra_st_);
+            if (rc == cudaSuccess) rc = cudaEventRecord(ra_ev_, ra_st_);
+            if (rc != cudaSuccess) {
+                cudaStreamSynchronize(ra_st_);
+                err = std::string("host KV prefix staging: ") + cudaGetErrorString(rc);
+                return false;
+            }
+        }
+    }
     bool ok = true;
     for (int off = 0; ok && off < R; off += arows_) {
         const int nb = std::min(arows_, R - off);
         xn_ = xn0 + (size_t) off * E;
         attn_ = at0 + (size_t) off * E;
-        ok = attention_step(l, pos0 + off, nb, off / arows_, err, phases);
+        ok = attention_step(l, pos0 + off, nb, off / arows_, err, phases, staged);
         if (ok && fuse_hc)
             add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps,
                              X_ + (size_t) off * 4 * E, coef_ + (size_t) off * bk::kHcCoef, bk::kHcCoef,
@@ -37,10 +69,11 @@ bool Session::attention(int l, int64_t pos0, int R, std::string& err, bool fuse_
     }
     xn_ = xn0;
     attn_ = at0;
+    if (ok && staged) return copy_rows(cache_[(size_t) l], staged, pos0, R);
     return ok;
 }
 
-bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& err, int phases) {
+bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& err, int phases, uint8_t* staged) {
     const int H = g_.heads[(size_t) l];
     const bool swa = g_.swa[(size_t) l];
     const int E = g_.n_embd, rank = g_.kv_lora;
@@ -130,7 +163,7 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     if (win(R)) {   // a window: the k_b product, the query rows and the cache rows in one launch (a segment's)
         const void* kb = T(l, "attn_k_b.weight")->ptr;
         each_seg(pos0, R, [&](const Seg& sg) {
-            uint8_t* cache = sg.s->cache_[(size_t) l];
+            uint8_t* cache = staged ? staged : sg.s->cache_[(size_t) l];
             const int32_t* pos_d = meta_d_ + 3 * arows_ + sg.row0;
             const float *q = q_ + (size_t) sg.row0 * H * g_.qk_dim, *kv = kvraw_ + (size_t) sg.row0 * kRowWidth;
             float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
@@ -139,7 +172,7 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
             else mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, (uint16_t*) cache, stream_);
         });
     } else {
-        uint8_t* cache = cache_[(size_t) l];
+        uint8_t* cache = staged ? staged : cache_[(size_t) l];
         heads_product(T(l, "attn_k_b.weight"), q_, g_.qk_dim, H * g_.qk_dim, H, rank, a.nope, R, qabs_);
         if (swa_steps) {}   // the window layer's rows go into its ring a piece at a time, each attended at once (below)
         else if (packed) mla_prepare(q_, qabs_, kvraw_, kvn, a, (int) pos0, R, ring, qcur_, cache, stream_);
@@ -170,6 +203,15 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     }
     if (!swa) {
         indexer(l, pos0, R, selecting, pools_of, err);
+        // The first attention step is the first consumer of the old prefix.
+        if (staged && step == 0 && pos0 > 0) {
+            const cudaError_t rc = cudaStreamWaitEvent(stream_, ra_ev_, 0);
+            if (rc != cudaSuccess) {
+                cudaStreamSynchronize(ra_st_);
+                err = std::string("host KV prefix join: ") + cudaGetErrorString(rc);
+                return false;
+            }
+        }
         each_seg(pos0, R, [&](const Seg& sg) {   // DFLY HOOK: each row's selection, for its conversation's drafter
             for (int t = sg.row0; t < sg.row0 + sg.rows; ++t) {
                 const bool sel = pools_of[(size_t) t] > keep;
@@ -198,7 +240,7 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
     } else if (!(phases & kTail)) {   // each segment over its own cache
         const float* sinks = F(l, "attn_sinks.weight");
         each_seg(pos0, R, [&](const Seg& sg) {
-            const uint8_t* cache = sg.s->cache_[(size_t) l];
+            const uint8_t* cache = staged ? staged : sg.s->cache_[(size_t) l];
             RowSpans rs;
             rs.firsts = meta_d_ + sg.row0;
             rs.counts = meta_d_ + arows_ + sg.row0;
@@ -206,6 +248,18 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
                 rs.cells = icells_ + (size_t) sg.row0 * cells_stride_;
                 rs.cells_stride = cells_stride_;
                 rs.fill = meta_d_ + 2 * arows_ + sg.row0;
+                // Selection and the DFly tap have finished using the scores on this stream. Gather
+                // per conversation, before attention and before another segment can reuse iscore_.
+                // Use only fixed bounds in the graph: all counts, fills and original IDs are read on replay.
+                if (m_.flags().kv_host_vmm && !big_bufs_ && !staged && win(R)) {
+                    const size_t room = (size_t) (m_.context() / g_.idx_pool + 1) * kIdxRows * sizeof(float);
+                    // Each segment uses the owning slot's state, including during a shared batch replay.
+                    if (!host_window::gather_roll(cache, rs, sg.rows, sparse_row_bytes(), iscore_, room,
+                                                  meta_d_ + 3 * arows_ + sg.row0, sg.s->hot_kv(l),
+                                                  host_window::roll_bytes(sparse_row_bytes()), stream_)) {
+                        host_window::gather(cache, rs, sg.rows, sparse_row_bytes(), iscore_, room, stream_);
+                    }
+                }
             }
             const float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
             float* ol = olat_ + (size_t) sg.row0 * H * rank;
@@ -292,7 +346,14 @@ void Session::indexer(int l, int64_t pos0, int R, bool selecting, const std::vec
             const int row_stride = std::min(max_stride, (max_pool + 3) & ~3);   // rows packed to this step's pools
             put_i32(iidx_meta_, meta, (size_t) n * 3);
             idx_scores_rows(iq_ + (size_t) t0 * a.heads * D, iw_ + (size_t) t0 * a.heads, sg.s->ipool_[(size_t) l], iidx_meta_, max_pool, n, a, iscore_, row_stride, stream_);
-            idx_select_rows(iscore_, row_stride, iidx_meta_, n, keep, P, icells_ + (size_t) t0 * cells_stride_, cells_stride_, stream_);
+            // Deep prompt rows can split the selection over many blocks per query. The FFN's gu_ is idle
+            // on this stream, while pair_rows_ may still hold the staged KV prefix.
+            int32_t* out = icells_ + (size_t) t0 * cells_stride_;
+            const bool partitioned = big_bufs_ && !split_ && !win(R) && n == kIdxRows && P == 4 && keep == 511 &&
+                                     g_.idx_select_tail && max_pool >= 65536 &&
+                                     idx_select_partitioned(iscore_, row_stride, iidx_meta_, n, max_pool, out, cells_stride_,
+                                                            gu_, gu_bytes_, stream_);
+            if (!partitioned) idx_select_rows(iscore_, row_stride, iidx_meta_, n, keep, P, out, cells_stride_, stream_);
         }
     });
 }

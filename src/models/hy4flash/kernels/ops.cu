@@ -114,8 +114,15 @@ __global__ void put_words_kernel(const PutWords<N> s, int* dst, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = s.w[i];
 }
 
-__global__ void wait_word_mark_kernel(const volatile uint32_t* word, uint32_t value, volatile uint32_t* mark) {
+template<bool Timed>
+__global__ void wait_word_mark_kernel(const volatile uint32_t* word, uint32_t value, volatile uint32_t* mark, uint64_t* wait_ns) {
+    uint64_t start, end;
+    if constexpr (Timed) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start) :: "memory");
     while (*word != value) __nanosleep(100);
+    if constexpr (Timed) {
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(end) :: "memory");
+        *wait_ns += end - start;   // one writer, always in the session stream
+    }
     __threadfence_system();
     *mark = value;
 }
@@ -475,8 +482,9 @@ void put_words(const void* src, void* dst, int n_words, void* stream) {
     }
 }
 
-void wait_word_mark(const uint32_t* word, uint32_t value, uint32_t* mark, void* stream) {
-    wait_word_mark_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value, mark);
+void wait_word_mark(const uint32_t* word, uint32_t value, uint32_t* mark, void* stream, uint64_t* wait_ns) {
+    if (wait_ns) wait_word_mark_kernel<true><<<1, 1, 0, (cudaStream_t) stream>>>(word, value, mark, wait_ns);
+    else wait_word_mark_kernel<false><<<1, 1, 0, (cudaStream_t) stream>>>(word, value, mark, nullptr);
 }
 
 void l2_read_ahead(const L2Ranges& r, uint32_t* mark, uint32_t value, void* stream) {

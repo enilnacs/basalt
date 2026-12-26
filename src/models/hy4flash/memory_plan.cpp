@@ -6,6 +6,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/hy4flash/context_policy.hpp"
@@ -18,8 +19,19 @@ namespace basalt::models::hy4flash {
 
 void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
+    if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX) {
+        p.reason = "hy4flash: --ple-row-cache must fit an unsigned 32-bit row count";
+        return;
+    }
     if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer) {
         p.reason = "hy4flash: the dry run covers one card and gpu-mode peer";
+        return;
+    }
+    const bool host = req.kv_host_vmm;
+    core::OnDevice here(host ? ask.cards[0].device : -1);
+    uint64_t host_granule;
+    if (const char* why = check_kv_placement(req, host_granule)) {
+        p.reason = std::string("hy4flash: ") + why;
         return;
     }
     struct Read {
@@ -82,11 +94,20 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (m.pack_.engram.present) {
         p.host.ple_mode = req.ple_io.empty() ? "direct" : req.ple_io;
         if (req.ple_io == "ram") p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
+        else {
+            p.host.ple = ngram::PleReader::cache_index_bytes((uint32_t) req.ple_row_cache);
+            bool known = false;
+            const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
+            if (known && p.host.ple > budget) {
+                p.reason = "hy4flash: not enough RAM for --ple-row-cache";
+                return;
+            }
+        }
     }
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
     int sparse = 0;
     for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
-    const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, sparse, row);
+    const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, sparse, row, host);
     if (c.weights > c.free) {
         p.why = "hy4flash: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
@@ -96,9 +117,13 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.ctx_ = want;
     // the caches are elastic: a session backs its first positions at start, the rest from the tier's copies as it grows
     const int64_t base = std::min<int64_t>(want, core::kElasticKvBase);
-    c.kv = ctxp::context_bytes(base, sparse, row);
-    c.kv_full = ctxp::context_bytes(want, sparse, row);
-    c.kv_per_token = (ctxp::context_bytes(want + 1024, sparse, row) - c.kv_full) / 1024;
+    c.kv = ctxp::context_bytes(base, sparse, row, host);
+    c.kv_full = ctxp::context_bytes(want, sparse, row, host);
+    c.kv_per_token = (ctxp::context_bytes(want + 1024, sparse, row, host) - c.kv_full) / 1024;
+    if (host) {
+        m.host_kv_bytes_ = ctxp::host_cache_bytes(want, sparse, row, req.sessions, host_granule);
+        p.host.pinned += m.host_kv_bytes_;
+    }
     const core::ExpertTierSpec spec = m.tier_spec(0);
     const core::ExpertTier::Reserve r = session_bufs_detail::expert_tier_reserve();
     model::TierAsk t;

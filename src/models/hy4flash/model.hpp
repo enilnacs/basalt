@@ -98,8 +98,8 @@ public:
     /// such slot and --gpu-plan counts the same way.
     uint64_t slot_buffer_bytes(int card) const;
     /// The KV floor (--kv-pool full|N) on card `card` (core::KvFloorShape) from the pack and the flags alone, the one the
-    /// start holds and --gpu-plan lays out: a conversation maps a session's slot state and its sparse layers' latent rows
-    /// and pooled keys; the expert tier, opened after it, keeps its least placement.
+    /// start holds and --gpu-plan lays out: a conversation maps a session's slot state, its pooled keys and any
+    /// device-backed latent rows; the expert tier, opened after it, keeps its least placement.
     core::KvFloorShape kv_floor_shape(int card) const;
     /// The global layer index card `card`'s tier layer 0 covers (g_.n_dense with one card).
     int tier_lo(int card = 0) const { return tier_lo_[(size_t) card]; }
@@ -182,6 +182,8 @@ private:
     mutable std::vector<void*> solo_owners_;
     model::GpuCards gpus_;                    ///< the cards the load received
     model::LoadRequest flags_;
+    static const char* check_kv_placement(const model::LoadRequest& req, uint64_t& host_granule);
+    uint64_t host_kv_bytes_ = 0;   ///< all sessions at full context, counted against the expert tier's host budget
     std::string path_;
     std::vector<uint8_t> embd_;
     uint32_t embd_type_ = 0;

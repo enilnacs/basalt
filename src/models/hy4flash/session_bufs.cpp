@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_bufs.cpp - Session scratch building and adoption, the row buffers and their use.
 #include "models/hy4flash/session_internal.hpp"
+#include "models/hy4flash/prompt_plan.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -33,6 +34,19 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     // for a word the host writes once the CPU's and the second card's rows landed
     {
         constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+        if (m_.cards() == 1 && prompt_plan::grouped_pack(g_, m_.pack().experts)) {
+            const int layers = g_.n_layers - g_.n_dense;
+            sc.resident_host.resize((size_t) layers);
+            const size_t bytes = (size_t) layers * sizeof(ResidentMap);
+            sc.resident_device = static_cast<const uint8_t**>(alloc(bytes, ok));
+            if (!sc.resident_device || cudaMemset(sc.resident_device, 0, bytes) != cudaSuccess) ok = false;
+            if (cudaHostAlloc((void**) &sc.queue_host, sizeof(ExpertQueue), kMapped) != cudaSuccess) ok = false;
+            else {
+                sc.pinned.push_back(sc.queue_host);
+                sc.queue_host->ready = 0;
+                if (cudaHostGetDevicePointer((void**) &sc.queue_device, sc.queue_host, 0) != cudaSuccess) ok = false;
+            }
+        }
         if (cudaHostAlloc((void**) &sc.h_ids, (size_t) kLookupK * 4, kMapped) != cudaSuccess) ok = false;
         else {
             sc.pinned.push_back(sc.h_ids);
@@ -187,9 +201,13 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
                           (g_.n_latent == 1536 || g_.n_latent == 2048 || g_.n_latent == 2304 || g_.n_latent == 2816) &&
                           (g_.n_ff_exp == 512 || g_.n_ff_exp == 1152 || g_.n_ff_exp == 1536) &&
                           (g_.n_latent % 256) == 0 && ((2 * g_.n_ff_exp) % 256) == 0;
-    const size_t pair_rows_b = (size_t) R * g_.n_used * g_.n_latent * 4;
+    // Only grouped FP4 with a complete ring may exceed kStep at long context. All steps reuse the same
+    // expert output and sort buffers. The per-token router inputs and final latent still span the entire chunk.
+    const int expert_R = R > prompt_plan::kStep && m_.context() > prompt_plan::kLongContext &&
+                         prompt_plan::grouped_pack(g_, m_.pack().experts) ? prompt_plan::kStep : R;
+    const size_t pair_rows_b = (size_t) expert_R * g_.n_used * g_.n_latent * 4;
     if (fp4_geom) {
-        const int64_t np = (int64_t) R * g_.n_used;
+        const int64_t np = (int64_t) expert_R * g_.n_used;
         const size_t out_b = ((size_t) np * std::max(g_.n_ff_exp, g_.n_latent) * 2 + 255) & ~(size_t) 255;
         const size_t a4h_b = (basalt::prefill::fp4::a4_bytes(np, 2 * g_.n_ff_exp, g_.n_expert) + 255) & ~(size_t) 255;
         if (out_b + a4h_b > pair_rows_b) gu_n = std::max<int64_t>(gu_n, (int64_t) ((a4h_b + 3) / 4));
@@ -199,14 +217,14 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     b.h_bytes = (size_t) h_n * 4;
     b.pair_rows_bytes = pair_rows_b;
     if (fp4_geom) {
-        const int64_t np = (int64_t) R * g_.n_used;
+        const int64_t np = (int64_t) expert_R * g_.n_used;
         b.fp4_bounds = (int32_t*) f(g_.n_expert + 1);
         b.fp4_tile_off = (int32_t*) f(g_.n_expert + 1);
         b.fp4_blk_off = (int32_t*) f(g_.n_expert + 1);
         b.fp4_tok = (int32_t*) f(np);
         b.fp4_dst = (int32_t*) f(np);
         b.fp4_exp = (int32_t*) f(np);
-        b.fp4_gsx = f(R);
+        b.fp4_gsx = f(expert_R);
         b.fp4_gsh = f((int64_t) basalt::prefill::fp4::scale_count(np, g_.n_expert));
         b.fp4_sort_scr = f((int64_t) ((bk::moe_sort_scratch((int) np, g_.n_expert) + 3) / 4));
         for (int i = 0; i < 2; ++i) {
@@ -219,7 +237,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     const int64_t eraw_row = m_.pack().engram.present ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
     b.erows = f((int64_t) A * g_.n_embd); b.ekv = f((int64_t) A * 5 * E); b.evalid = f(A);
     b.eraw = eraw_row > 0 ? (uint8_t*) f(((int64_t) A * eraw_row + 3) / 4) : nullptr;
-    b.pair_rows = f((int64_t) R * g_.n_used * g_.n_latent);
+    b.pair_rows = f((int64_t) expert_R * g_.n_used * g_.n_latent);
     b.pair_map = (int32_t*) f((int64_t) R * g_.n_used); // the identity maps are the ids of MMQ products: a tile reads the ids of its 128 columns, past the last row of the product
     b.pair_ident = (int32_t*) f((int64_t) R * g_.n_used + kMmqTile);
     b.mmq_ident = (int32_t*) f(A + kMmqTile);

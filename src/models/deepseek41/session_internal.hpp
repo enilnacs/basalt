@@ -36,6 +36,7 @@
 #include "models/deepseek41/vhead_policy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/tier_reports.hpp"
+#include "basalt/core/profile_writer.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
 #include <cuda_runtime.h>
@@ -270,9 +271,7 @@ protected:
     bool batch_end(std::optional<cudaError_t> synced) override;
 public:
 private:
-    void save_profile(const char* why);
-    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
-    int64_t saved_lookups_ = 0;
+    core::ProfileWriter profile_writer_;
     // session_prompt.cpp
     bool make_prefill_fit(int tokens, std::string& err);
     uint64_t prefill_lend_bytes(int tokens) const;

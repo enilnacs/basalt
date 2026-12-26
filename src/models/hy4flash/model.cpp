@@ -10,6 +10,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
@@ -179,6 +180,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.pool_affinity_given = flags_.pool_affinity_given;
     // the profile ranks the 41 MoE layers; a split card's tier holds a slice of them and takes its slice of the ranking
     s.expert_profile = flags_.expert_profile;
+    s.learn_profile = !flags_.expert_profile_save.empty();
     if (cards() > 1) {
         s.profile_layers = g.n_layers - g.n_dense;
         s.profile_layer_lo = lo - g.n_dense;
@@ -194,7 +196,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.share_max_tokens = kMaxChunk;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
-    s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
+    s.host.bytes = [this] { return (engram_ ? engram_->ram_bytes() : 0) + host_kv_bytes_; };
     return s;
 }
 
@@ -371,6 +373,14 @@ program::VramReserve Hy4Model::vram_reserve() const {
     return program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, models::default_vram_reserve_mib(models::kHy4flashReserve, cards()), 0);
 }
 
+const char* Hy4Model::check_kv_placement(const model::LoadRequest& req, uint64_t& host_granule) {
+    if (const char* why = ctxp::placement_error(req.kv_resident, req.kv_host_vmm, req.kv_host_vmm_auto,
+                                                req.gpus.mode == program::GpuMode::One)) return why;
+    host_granule = req.kv_host_vmm ? core::vmm::host_granularity() : 0;
+    if (req.kv_host_vmm && !host_granule) return "--kv-resident host requires NVIDIA host NUMA VMM support";
+    return nullptr;
+}
+
 model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                              std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "hy4flash: no model path"};
@@ -380,6 +390,8 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "hy4flash: " + err};
     cudaGetDevice(&device_);
+    uint64_t host_granule;
+    if (const char* why = check_kv_placement(req, host_granule)) return {model::Status::Error, std::string("hy4flash: ") + why};
     const Geometry& g = pack_.geo;
     tier_lo_ = {g.n_dense, g.n_dense};
     tier_n_ = {g.n_layers - g.n_dense, g.n_layers - g.n_dense};
@@ -496,6 +508,8 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         basalt::log::info("basalt hy4flash", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows the "
                           "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0);
     }
+    if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX)
+        return {model::Status::Error, "hy4flash: --ple-row-cache must fit an unsigned 32-bit row count"};
     // the Engram table before the context and the tier are sized: under --ple-io ram its RAM is taken and held here,
     // and its bytes are a part of the start's one pass
     if (pack_.engram.present) {
@@ -505,8 +519,14 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             if (!engram_ram_.open(path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, reads, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return {model::Status::Error, "hy4flash: " + err};
-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
-            return {model::Status::Error, "hy4flash: " + err};
+        } else {
+            const auto cache_rows = (uint32_t) req.ple_row_cache;
+            bool known = false;
+            const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
+            if (known && ngram::PleReader::cache_index_bytes(cache_rows) > budget)
+                return {model::Status::Error, "hy4flash: not enough RAM for --ple-row-cache"};
+            if (!engram_->open(path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes))
+                return {model::Status::Error, "hy4flash: " + err};
         }
     }
     // the context: refused when its caches would take more than half of what the weights leave; with a split, per card, and
@@ -522,7 +542,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                 OnDevice here(card_device(c));
                 size_t free_b = 0, total_b = 0;
                 basalt::core::gpu_mem_info(&free_b, &total_b);
-                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_);
+                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_, req.kv_host_vmm);
                 if (!p.error.empty())
                     return {model::Status::Error, "hy4flash: card " + std::to_string(c) + ": " + p.error};
                 least = least == 0 ? p.context : std::min(least, p.context);
@@ -533,9 +553,15 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             basalt::core::gpu_mem_info(&free_b, &total_b);
             int sparse = 0;
             for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
-            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_);
+            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_, req.kv_host_vmm);
             if (!p.error.empty()) return {model::Status::Error, "hy4flash: " + p.error};
             ctx_ = p.context;
+            if (req.kv_host_vmm) {
+                host_kv_bytes_ = ctxp::host_cache_bytes(ctx_, sparse, kv_row_, req.sessions, host_granule);
+                reads.planned_ram_bytes += host_kv_bytes_;
+                basalt::log::info("basalt hy4flash", "host KV: sparse latent rows up to %.2f GiB pinned across %d slots, pooled keys and windows in VRAM",
+                                  (double) host_kv_bytes_ / kGiB, std::max(req.sessions, 1));
+            }
         }
     }
     basalt::log::info("basalt hy4flash", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(), (double) dense / (double) kGiB);
@@ -665,7 +691,10 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
                     cudaFree(packed);
                     return {model::Status::Error, "hy4flash: device copy failed packing " + na + " + " + nb};
                 }
-                cudaDeviceSynchronize();
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    cudaFree(packed);
+                    return {model::Status::Error, "hy4flash: failed to synchronize paired Q8 repack"};
+                }
                 cudaFree(a.ptr);
                 cudaFree(b.ptr);
                 a.ptr = dst;
@@ -706,8 +735,9 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
                 }
                 d.q8_planes = true;
             }
-            cudaDeviceSynchronize();
+            const cudaError_t sync = cudaDeviceSynchronize();
             cudaFree(tmp);
+            if (sync != cudaSuccess) return {model::Status::Error, "hy4flash: failed to synchronize Q8 repack"};
         }
     }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers

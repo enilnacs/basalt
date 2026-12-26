@@ -335,22 +335,40 @@ __device__ __forceinline__ uint32_t order_key(float f) {
     return u ^ ((u >> 31) ? 0xffffffffu : 0x80000000u);
 }
 
+// Pool indices sort ascending, with equal scores already resolved in favour of the earlier pools.
+// Distances below 32 stay within a warp. For 511 pools this leaves 15 block barriers instead of 45.
 __device__ __forceinline__ void block_bitonic_sort(int32_t* arr, int p2, int t) {
-    for (int sz = 2; sz <= p2; sz <<= 1) {
-        for (int st = sz >> 1; st > 0; st >>= 1) {
-            if (t < p2) {
-                const int ixj = t ^ st;
-                if (ixj > t) {
-                    const bool asc = ((t & sz) == 0);
-                    const int32_t a = arr[t], b = arr[ixj];
-                    if ((a > b) == asc) {
-                        arr[t] = b;
-                        arr[ixj] = a;
-                    }
-                }
+    auto compare = [&](int x, int sz, int st) {
+        const int y = __shfl_xor_sync(0xffffffffu, x, st);
+        return ((t & sz) == 0) == ((t & st) == 0) ? min(x, y) : max(x, y);
+    };
+    // Always run a whole warp for a short tie list. The padded lanes never write beyond the list.
+    if (t < max(p2, 32)) {
+        int x = t < p2 ? arr[t] : 0x7fffffff;
+#pragma unroll
+        for (int sz = 2; sz <= 32; sz <<= 1) {
+#pragma unroll
+            for (int st = sz >> 1; st > 0; st >>= 1) x = compare(x, sz, st);
+        }
+        if (t < p2) arr[t] = x;
+    }
+    __syncthreads();
+    for (int sz = 64; sz <= p2; sz <<= 1) {
+        for (int st = sz >> 1; st >= 32; st >>= 1) {
+            if (t < p2 && !(t & st)) {
+                const int a = arr[t], b = arr[t ^ st];
+                arr[t] = t & sz ? max(a, b) : min(a, b);
+                arr[t ^ st] = t & sz ? min(a, b) : max(a, b);
             }
             __syncthreads();
         }
+        if (t < p2) {
+            int x = arr[t];
+#pragma unroll
+            for (int st = 16; st > 0; st >>= 1) x = compare(x, sz, st);
+            arr[t] = x;
+        }
+        __syncthreads();
     }
 }
 
@@ -395,7 +413,7 @@ __global__ void __launch_bounds__(kSelThreads) select_kernel(const float* __rest
         scores += (size_t) row * stride;
         cells += (size_t) row * cells_stride;
     }
-    __shared__ int hist[2048];
+    __shared__ __align__(8) int hist[2048];
     __shared__ uint32_t cand_key[kMaxCand];
     __shared__ int32_t cand_idx[kMaxCand];
     __shared__ int32_t sel_idx[kMaxFastK];
@@ -405,24 +423,16 @@ __global__ void __launch_bounds__(kSelThreads) select_kernel(const float* __rest
     const int t = threadIdx.x, lane = t & 31;
 
     auto find_bin = [&](int nb, int shift, uint32_t cur_prefix, int cur_rem) {
-        if (t < 32) {
-            const int per = nb / 32, top = nb - 1 - lane * per;
-            int s = 0;
-            for (int j = 0; j < per; ++j) s += hist[top - j];
-            int incl = s;
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const int v = __shfl_up_sync(0xffffffffu, incl, o);
-                if (lane >= o) incl += v;
-            }
-            const int first = __ffs(__ballot_sync(0xffffffffu, incl >= cur_rem)) - 1;
-            if (lane == first) {
-                int c = incl - s, b = top;
-                for (; c + hist[b] < cur_rem; --b) c += hist[b];
-                sh_prefix = cur_prefix | ((uint32_t) b << shift);
-                sh_rem = cur_rem - c;
-                sh_bin_cnt = hist[b];
-            }
+        // Read the histogram in reverse rank order with all warps. A single warp scanning 64 bins
+        // per lane at stride 64 would send all 32 lanes to the same shared-memory bank.
+        const int top = nb == 2048 ? 2047 - 2 * t : 1023 - t;
+        const int2 bins = nb == 2048 ? reinterpret_cast<const int2*>(hist)[1023 - t] : make_int2(0, hist[top]);
+        const int before = block_excl_scan(bins.x + bins.y, warp_sums, t);
+        if (before < cur_rem && cur_rem <= before + bins.x + bins.y) {
+            const bool lower = before + bins.y < cur_rem;
+            sh_prefix = cur_prefix | ((uint32_t) (top - lower) << shift);
+            sh_rem = cur_rem - before - (lower ? bins.y : 0);
+            sh_bin_cnt = lower ? bins.x : bins.y;
         }
         __syncthreads();
     };

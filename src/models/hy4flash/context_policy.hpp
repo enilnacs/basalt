@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/models/hy4flash/kv_row.hpp"
 
 #include <algorithm>
@@ -19,7 +20,23 @@ constexpr int kRowBytes = kRowWidth * 2;   ///< fp16
 constexpr int kPoolDim = 128, kPoolSize = 4;
 constexpr int kPoolRowBytes = kPoolDim * 2;   ///< a pooled key, fp16
 
-/// Device bytes of the sparse layers' caches for `positions` positions.
+inline const char* placement_error(int64_t resident, bool host, bool automatic, bool one_card) {
+    if (automatic || resident != 0) return "--kv-resident accepts 0 or host";
+    if (host && !one_card) return "--kv-resident host requires one GPU";
+    return nullptr;
+}
+
+/// Each sparse layer of each session owns its own elastic mapping. Only latent rows can move to host RAM.
+inline uint64_t host_cache_bytes(int64_t positions, int sparse_layers, KvRow row, int sessions, uint64_t granule) {
+    return (uint64_t) std::max(sessions, 1) * sparse_layers * core::kv_pages((uint64_t) positions * kv_row_bytes(row), granule);
+}
+
+/// A prompt can attend over a temporary copy only if it fits the entire visible prefix including its own rows.
+inline bool stage_fits(int64_t pos0, int rows, uint64_t row_bytes, uint64_t room) {
+    return pos0 >= 0 && rows > 0 && row_bytes && (uint64_t) pos0 + (uint64_t) rows <= room / row_bytes;
+}
+
+/// Logical bytes of the sparse layers' caches, including saved cells regardless of placement.
 inline uint64_t cache_bytes(int64_t positions, int sparse_layers, KvRow row = KvRow::Fp16) {
     return (uint64_t) sparse_layers * ((uint64_t) positions * kv_row_bytes(row) + ((uint64_t) positions / kPoolSize + 1) * kPoolRowBytes);
 }
@@ -27,7 +44,11 @@ inline uint64_t cache_bytes(int64_t positions, int sparse_layers, KvRow row = Kv
 inline uint64_t ring_bytes(int window, int swa_layers) { return (uint64_t) swa_layers * (uint64_t) window * kRowBytes; }
 /// The decode indexer's score row.
 inline uint64_t workspace_bytes(int64_t positions) { return ((uint64_t) positions / kPoolSize + 1) * 4; }
-inline uint64_t context_bytes(int64_t positions, int sparse_layers, KvRow row = KvRow::Fp16) { return cache_bytes(positions, sparse_layers, row) + workspace_bytes(positions); }
+/// Device bytes only. The indexer always runs on resident pooled keys.
+inline uint64_t context_bytes(int64_t positions, int sparse_layers, KvRow row = KvRow::Fp16, bool host = false) {
+    const uint64_t moved = host ? host_cache_bytes(positions, sparse_layers, row, 1, 1) : 0;
+    return cache_bytes(positions, sparse_layers, row) + workspace_bytes(positions) - moved;
+}
 
 struct Plan {
     int64_t context = 0;   ///< the context the engine runs with; 0 when refused
@@ -38,7 +59,7 @@ struct Plan {
 /// are resident: below kMinContext or past the native maximum is refused. The caches are elastic (core/elastic_kv.hpp): a session
 /// backs its first kElasticKvBase positions at start, refused when they need more than half the free memory; the rest comes from
 /// the expert tier when a prompt needs it.
-inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, int sparse_layers, KvRow row = KvRow::Fp16) {
+inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, int sparse_layers, KvRow row = KvRow::Fp16, bool host = false) {
     Plan p;
     if (native <= 0) native = kLegacyContext;
     if (requested < kMinContext) {
@@ -50,7 +71,7 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
         return p;
     }
     const int64_t base = std::min<int64_t>(requested, core::kElasticKvBase);
-    const uint64_t need = context_bytes(base, sparse_layers, row);
+    const uint64_t need = context_bytes(base, sparse_layers, row, host);
     if (need > free_bytes / 2) {
         p.error = "--max-context " + std::to_string(requested) + ": the first " + std::to_string(base) + " positions need " +
                   std::to_string(need >> 20) + " MiB of latent caches, more than half of the " + std::to_string(free_bytes >> 20) +

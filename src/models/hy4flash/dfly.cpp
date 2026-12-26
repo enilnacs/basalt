@@ -1,5 +1,7 @@
 // src/models/hy4flash/dfly.cpp - the DFly2 drafter on the device: weights, the tap, and the block pass (dfly.hpp).
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/graph.hpp"
 #include "basalt/core/on_device.hpp"
 #include "models/hy4flash/dfly.hpp"
 
@@ -17,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -302,8 +305,54 @@ struct DflyRunner::Impl {
     int device = -1;
     bool pending = false;
 
+    // Each width warms once. Only layer weights, fixed scratch and the pointers to device counts are captured.
+    // A growing context changes the counts, not the launch shape. The runner owns the scratch and its graphs together.
+    std::vector<core::CapturedGraph> parts[kDflyMaxDrafts];
+    bool warm[kDflyMaxDrafts]{};
+    double capture_ms = 0.0;
+
+    template<class Fn>
+    bool run_part(int width, int part, cudaStream_t st, Fn&& body, std::string& err) {
+        if (!env.graphs || !d.lc_rank || !st || !warm[width - 1]) {
+            body();
+            return true;
+        }
+        auto& set = parts[width - 1];
+        if (set.empty()) set.resize((size_t) d.layers + 1);
+        auto& graph = set[(size_t) part];
+        if (graph.valid()) return graph.launch(st, err);
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        bool ok = graph.begin(st, err);
+        if (ok) {
+            try {
+                body();
+                if (const auto status = cudaGetLastError(); status != cudaSuccess)
+                    throw std::runtime_error(cudaGetErrorString(status));
+            } catch (...) {
+                cudaGraph_t discard = nullptr;
+                cudaStreamEndCapture(st, &discard);
+                if (discard) cudaGraphDestroy(discard);
+                throw;
+            }
+            ok = graph.end(st, err);
+        }
+        capture_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        if (ok) return graph.launch(st, err);
+        if (graph.status() != cudaErrorMemoryAllocation) return false;
+        // Nothing launched. Give back only this drafter's graphs and do not thrash the verifier's cache.
+        (void) cudaGetLastError();
+        err.clear();
+        env.graphs = false;
+        for (auto& shape : parts) shape.clear();
+        basalt::log::warn("basalt hy4flash", "no device memory for draft graphs, running the drafter directly");
+        body();
+        return true;
+    }
+
     ~Impl() {
         const core::OnDevice on(device);
+        for (auto& shape : parts) shape.clear();
         for (void* p : bufs) cudaFree(p);
         for (void* p : pinned) cudaFreeHost(p);
     }
@@ -397,12 +446,15 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
 
 DflyRunner::~DflyRunner() = default;
 
+double DflyRunner::capture_ms() const { return p_->capture_ms; }
+
 bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, int row, const void* const* cache, void* stream,
                        std::string& err, int64_t rope_pos) {
     Impl& p = *p_;
     const core::OnDevice on(p.device);
     const DflyDims& d = p.d;
     const DflyWeights& w = *p.w;
+    p.capture_ms = 0.0;
     if (n < 1 || n > d.max_drafts() || row < 0) {
         err = "dfly: a block of " + std::to_string(n) + " drafts";
         return false;
@@ -470,17 +522,7 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             }
         }
         cudaMemcpyAsync(p.meta_d, p.meta_h, (size_t) d.layers * 16 * 4, cudaMemcpyHostToDevice, st);
-        for (int i = 0; i < d.layers; ++i) {
-            const DflyLayer& L = w.layer[(size_t) i];
-            // the target's rows this block reads: the cells its row selected (or every position before the anchor)
-            const int cnt = tap.count(i, row), nctx = nctxs[i];
-            const int32_t* cells = cnt < 0 ? nullptr : tap.cells(i, row);
-            if (kv_packed(a.row)) dfly_gather_packed((const uint8_t*) cache[i], cells, nctx, a.row, p.ctx, st);
-            else if (a.row == KvRow::F32) dfly_gather_rows((const float*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
-            else dfly_gather_rows((const uint16_t*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
-
-            {
-            bk::PdlScope pdl(true, /*first_plain=*/true);
+        auto project = [&](const DflyLayer& L) {
             bk::rms_norm_rows(p.X, L.in_ln, p.xn, R, E, d.rms_eps, st);
             bk::native_quantize_q8_1(p.xn, p.in_q8, E, R, st);   // q_a, kv_a and the gate read it
             if (E == 3072) {
@@ -498,15 +540,8 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
                 p.mmq(L.kv_a, p.in_q8, p.kvraw, E, kDflyRowWidth, R, st);
             }
             dfly_absorb_k(L.kv_b, p.q, H * QW, QW, R, H, p.qabs, st);
-            // the block's rows land after the selected ones, turned by their rotary positions: position rp + r of this base is
-            // row nctx + r of ctx
-            const int64_t rp = rope_pos < 0 ? pos : rope_pos;
-            if (kv_packed(a.row)) {
-                mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.packed, st);
-                dfly_gather_packed(p.packed, nullptr, R, a.row, p.ctx + (int64_t) nctx * kDflyRowWidth, st);
-            } else {
-                mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.ctx + (int64_t) nctx * kDflyRowWidth, st);
-            }
+        };
+        auto attend = [&](int i, const DflyLayer& L) {
             RowSpans rs;
             rs.firsts = p.meta_d + i * 16;
             rs.counts = p.meta_d + i * 16 + 8;
@@ -524,9 +559,34 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             bk::swiglu_scaled(p.g, p.u, nullptr, nullptr, p.h, R, d.ffn, d.ffn, st);
             p.mm(L.mlp_down, p.h, d.ffn, p.mlp, E, d.ffn, E, R, st, true);
             add_vectors(p.X1, p.mlp, p.X, R * E, st);
+        };
+        // A part spans the attention and FFN of the previous layer and the next layer's projections.
+        // The gathers, cache addresses, row offsets and rotary positions between parts are always live.
+        for (int i = 0; i <= d.layers; ++i) {
+            if (!p.run_part(R, i, st, [&] {
+                    bk::PdlScope pdl(true, /*first_plain=*/true);
+                    if (i > 0) attend(i - 1, w.layer[(size_t) i - 1]);
+                    if (i < d.layers) project(w.layer[(size_t) i]);
+                    else bk::rms_norm_rows(p.X, w.final_norm, p.z, R, E, d.rms_eps, st);
+                }, err)) return false;
+            if (i == d.layers) break;
+            const DflyLayer& L = w.layer[(size_t) i];
+            // the target's rows this block reads: the cells its row selected (or every position before the anchor)
+            const int cnt = tap.count(i, row), nctx = nctxs[i];
+            const int32_t* cells = cnt < 0 ? nullptr : tap.cells(i, row);
+            if (kv_packed(a.row)) dfly_gather_packed((const uint8_t*) cache[i], cells, nctx, a.row, p.ctx, st);
+            else if (a.row == KvRow::F32) dfly_gather_rows((const float*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
+            else dfly_gather_rows((const uint16_t*) cache[i], cells, nctx, kDflyRowWidth, p.ctx, st);
+            // the block's rows land after the selected ones, turned by their rotary positions: position rp + r of this base is
+            // row nctx + r of ctx
+            const int64_t rp = rope_pos < 0 ? pos : rope_pos;
+            if (kv_packed(a.row)) {
+                mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.packed, st);
+                dfly_gather_packed(p.packed, nullptr, R, a.row, p.ctx + (int64_t) nctx * kDflyRowWidth, st);
+            } else {
+                mla_prepare(p.q, p.qabs, p.kvraw, L.kv_a_ln, a, (int) rp, R, 0, p.qcur, p.ctx + (int64_t) nctx * kDflyRowWidth, st);
             }
         }
-        bk::rms_norm_rows(p.X, w.final_norm, p.z, R, E, d.rms_eps, st);
     } catch (const std::exception& e) {
         err = std::string("dfly: ") + e.what();
         return false;
@@ -536,6 +596,7 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
         err = std::string("dfly: CUDA: ") + cudaGetErrorString(ce);
         return false;
     }
+    p.warm[R - 1] = true;
     p.n = n;
     p.anchor = anchor;
     p.pending = true;
@@ -669,6 +730,7 @@ bool DflyHook::init(const DflyWeights* w, int sel_cap, int64_t ctx, std::functio
     env.embed = std::move(embed);
     env.sel_cap = sel_cap;
     env.row = row;
+    env.graphs = dump.empty() && !core::diagnostics().no_draft_graphs;
     runner_ = DflyRunner::create(env, err);
     if (!runner_) {
         tap_.reset();

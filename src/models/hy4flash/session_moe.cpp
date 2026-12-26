@@ -1,5 +1,6 @@
 // src/models/hy4flash/session_moe.cpp - Session FFN and MoE: tier opening, the MoE head and tail, replayed and batched layers, and the fp4 checks.
 #include "models/hy4flash/session_internal.hpp"
+#include "models/hy4flash/prompt_plan.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -379,7 +380,7 @@ bool Session::layer_fp4_prompt(int l, int R) const {
     if (tier_->share_for(tl)) return false;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     if (el.gu_type != kTypeNvfp4 || el.d_type != kTypeNvfp4) return false;
-    return fp4_bufs_fit(R);
+    return fp4_bufs_fit(prompt_plan::launch_rows(m_.context(), R));
 }
 
 bool Session::fp4_all_main(int l, int R) const {

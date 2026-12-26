@@ -213,9 +213,11 @@ public:
         std::function<bool(int32_t, float*)> embed;              ///< a token's embedding row (E floats, host)
         int sel_cap = 2056;                                      ///< cells of a selection
         KvRow row = KvRow::Fp16;                                ///< target sparse cache storage
+        bool graphs = true;                                     ///< false for diagnostics and the direct parity reference
     };
     static std::unique_ptr<DflyRunner> create(const Env& env, std::string& err);
     ~DflyRunner();
+    double capture_ms() const;   ///< host time recording the last block's new parts, not their replay
 
     /// Enqueues `n` drafts (up to 5 for DFly2 or 7 for DFly2.1) after `anchor` at `pos`: the target's caches `cache[i]` (draft
     /// layer i's: fp16 rows of 576, or packed rows) and the tap's row `row`. Nothing is read from the host but the
@@ -254,6 +256,7 @@ public:
               const std::string& dump, KvRow row, std::string& err);
     void release() { tap_.reset(); runner_.reset(); row0_ = -1; pending_ = 0; }
     bool on() const { return runner_ != nullptr; }
+    double capture_ms() const { return pending_ && runner_ ? runner_->capture_ms() : 0.0; }
     void begin_window(int64_t pos0) { if (tap_) tap_->begin_window(pos0); }
     void invalidate() { if (tap_) tap_->invalidate(); row0_ = -1; pending_ = 0; }
     void run(int row0) { row0_ = row0; }   ///< the next run of rows starts at this row of the window (-1: none is kept)

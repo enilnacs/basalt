@@ -318,6 +318,9 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
+    case Flag::diag_prompt_warmup: diag.prompt_warmup = true; break;
+    case Flag::diag_no_draft_graphs: diag.no_draft_graphs = true; break;
+    case Flag::decode_timing: diag.decode_timing = true; break;
     case Flag::draft_log: diag.draft_log = text; break;
     case Flag::diag_teacher: o.diag_teacher = true; break;
     case Flag::diag_rows: o.diag_rows = (int) v.number; break;

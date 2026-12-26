@@ -10,6 +10,44 @@
 
 namespace basalt::core {
 
+std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
+    int dev = device_;
+    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
+    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes()) - lent_bytes_}};
+    for (const auto& p : peers_)
+        if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
+    return out;
+}
+
+uint64_t ExpertTier::ram_bytes() const {
+    if (ram_.empty() || cover_ <= 0) return 0;
+    uint64_t n = 0;
+    for (int l = 0; l < n_layers_; ++l)
+        n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
+                 ? ram_compact_span_[(size_t) l]
+                 : (uint64_t) (cover_ + ((!spare_.empty() && spare_[(size_t) l] >= 0) ? 1 : 0)) *
+                       s_.layers[(size_t) l].blob_bytes;
+    return n;
+}
+
+int64_t ExpertTier::gpu_slots() const {
+    int64_t n = slots();
+    for (const auto& p : peers_)
+        if (p) n += p->cache().slots();
+    return n;
+}
+
+void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups) {
+    if (!map_.is_open()) map_.open(n_layers_, n_expert_);
+    pair_home.clear();
+    for (int l = 0; l < n_layers_; ++l)
+        for (int e = 0; e < n_expert_; ++e) {
+            const Source s = locate(l, e);
+            pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
+        }
+    map_.take(lookups);
+}
+
 model::ModelSession::ExpertCounts tier_counts(Tiers tiers) {
     model::ModelSession::ExpertCounts n;
     for (const ExpertTier* t : tiers) {

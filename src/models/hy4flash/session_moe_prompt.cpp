@@ -757,8 +757,9 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     const bool split_fetch = !peer && !tier_->peer() && !split_ && (!lossy_ || tail_overlap) && !big_bufs_ && !diag(l) &&
                              !tier_->reads_open() && !tier_->spill().experts && G <= kMaxWindow && G <= 8 &&
                              prompt_plan::grouped_fp4(g_, el);
+    const bool adaptive = split_fetch && !m_.flags().reproducible && !m_.flags().diag_tier_frozen;
     const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start)
-                          : split_fetch ? tier_->fetch_split(tl, lk, boundary)
+                          : split_fetch ? tier_->fetch_split(tl, lk, boundary, adaptive && G > 1 ? start : nullptr)
                                         : tier_->fetch(tl, lk);
     if (tier_->tier_failed()) {
         err = "the expert tier could not complete the requested transfers";
@@ -784,6 +785,19 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     if (pd.cpu && !pd.reading) tier_->promote(tl, lk);
     // then the CPU's share: it takes longest, and the pool's workers run it while the card's share launches
     if (pd.cpu) tier_->start_cpu_rows(tl, h_x_, lk, start, pd.tok, pd.row, h_rows_);
+    // On a single card the CPU jobs and their fetch event are already published.
+    // Let the joiner drain the pool while this thread builds the device plans.
+    const auto hand_join = [&] {
+        if (!joiner_.joinable()) joiner_ = std::thread([this] { joiner_loop(); });
+        {
+            std::lock_guard<std::mutex> g(jm_);
+            jwork_ = true;
+            jdone_.store(false, std::memory_order_relaxed);
+        }
+        pd.joiner = true;
+        jcv_.notify_one();
+    };
+    if (adaptive && use_joiner_ && pd.cpu && pd.word && !pd.reading) hand_join();
     // the card's share: the experts its slots hold, then the fetched ones once their copies landed; the plans travel in
     // kernel parameters, in stream order
     const auto make_plan = [&](Plan& p, bool fetched, int& ne, int last = -1, bool tail = false) {
@@ -828,7 +842,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     if (pd.word) read_ahead(l, pd.word, st);
     if (n_fetched) {
         Plan& p2 = put.plan;   // put_words copied the first plan into its launch's parameters
-        // Direct fetches of at least three experts can start work on all but the last
+        // Direct fetches of at least two experts can start work on all but the last
         // while that final copy is in flight. Both groups write their original rows.
         // Plan and scratch reuse are ordered on st. The final wait still covers all copies.
         if (boundary.prefix) {
@@ -873,18 +887,8 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         tier_->mark_gap(st);   // the promotions' copies start behind the sum, using the next layer's attention/head gap
         tier_->pump(-1, 2 + G);
     }
-    // the rows land and the word is written on the joiner thread, while this thread queues the next layer's work: the
-    // card goes on as soon as the CPU's and the second card's rows are in, not once the next launches are out
-    if (use_joiner_ && pd.word && !pd.reading) {
-        if (!joiner_.joinable()) joiner_ = std::thread([this] { joiner_loop(); });
-        {
-            std::lock_guard<std::mutex> g(jm_);
-            jwork_ = true;
-            jdone_.store(false, std::memory_order_relaxed);
-        }
-        pd.joiner = true;
-        jcv_.notify_one();
-    }
+    // Peers and other dispatch paths still hand off after their work is queued.
+    if (use_joiner_ && pd.word && !pd.reading && !pd.joiner) hand_join();
     return true;
 }
 

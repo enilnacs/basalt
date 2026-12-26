@@ -379,7 +379,9 @@ public:
         cudaEvent_t prefix = nullptr;
         int last = -1;   ///< index into Lookup, independent of the transfer order
     };
-    int fetch_split(int layer, Lookup& lk, FetchBoundary& boundary);
+    /// Optional offsets of the rows per expert, like fetch_rows. A second row
+    /// adds one bounded vote to the decaying eviction score for this window.
+    int fetch_split(int layer, Lookup& lk, FetchBoundary& boundary, const int* start = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     int fetch_rows(int layer, Lookup& lk, const int* start);
     bool await_fetch(cudaStream_t main, std::string& err);

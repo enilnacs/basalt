@@ -780,9 +780,17 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) { return fetch_impl
 
 int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
 
-int ExpertTier::fetch_split(int layer, Lookup& lk, FetchBoundary& boundary) {
+int ExpertTier::fetch_split(int layer, Lookup& lk, FetchBoundary& boundary, const int* start) {
     boundary = {};
-    return fetch_impl(layer, lk, nullptr, nullptr, &boundary);
+    // Repeated rows amortize one transfer. Give them one extra vote at most,
+    // without inflating admission counts or the observed routing profile.
+    if (start && !s_.diag_tier_frozen && !looks_.empty()) {
+        const size_t base = (size_t) layer * n_expert_;
+        for (int i = 0; i < lk.k; ++i)
+            if (!lk.dropped[i] && start[i + 1] - start[i] >= 2)
+                core::policy::count_look(looks_[base + lk.experts[i]]);
+    }
+    return fetch_impl(layer, lk, nullptr, start, &boundary);
 }
 
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, FetchBoundary* boundary) {
@@ -903,7 +911,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     // claim(whole=true, later=false) just appended its event on fetch_stream_.
                     // One event orders every preceding copy, regardless of the router order.
                     const Pending& p = pending_.back();
-                    if (started >= 2) *boundary = {previous, i};
+                    // 'started' counts earlier successful claims, not candidate
+                    // misses. Even a single completed prefix can run while
+                    // the second copy is in flight. Keep the last such event.
+                    if (started >= 1) *boundary = {previous, i};
                     previous = events_[(size_t) p.event];
                 }
                 lk.dev[i] = slot_ptr(slot);

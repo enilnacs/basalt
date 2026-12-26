@@ -99,6 +99,75 @@ struct Model {
     }
 };
 
+// A four-miss window starts two direct copies at the initial 50% bus share.
+// Check the boundary using the original router indices, even with an empty group.
+static void split_fetch_test(core::ExpertTierSpec spec, const std::vector<uint8_t>& data, uint64_t blob) {
+    spec.admit_uses = 1;
+    spec.top_k = 4;
+    spec.route_tail_skip = 3;
+    spec.victim_half_life = 256;
+    auto tier_p = std::make_unique<core::ExpertTier>(spec);
+    auto& tier = *tier_p;
+    core::LoadPlan plan;
+    std::string err;
+    float* host = nullptr;
+    CHECK(cudaHostAlloc((void**) &host, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+    if (!host) return;
+    const bool ready = tier.open(copies_only(), host, plan, err) && load_tier(tier, plan, err);
+    if (!ready) std::fprintf(stderr, "split fetch fixture: %s\n", err.c_str());
+    CHECK(ready);
+    if (ready) {
+        std::vector<uint8_t> back(blob);
+        for (int l : {0, 1}) {
+            // Equal counts retain the existing reverse router tie break.
+            const int32_t ids[] = {8, 9, -1, 10, 11};
+            const int shared[] = {0, 4, 6, 6, 7, 8}, tied[] = {0, 2, 4, 4, 6, 8};
+            const int first = l ? 4 : 0, last = l ? 3 : 1;
+            core::ExpertTier::Lookup lk{};
+            core::ExpertTier::FetchBoundary bd{};
+            tier.begin_token(4);
+            CHECK(tier.lookup(l, ids, 5, lk, err));
+            CHECK(tier.fetch_split(l, lk, bd, l ? tied : shared) == 2);
+            CHECK(bd.prefix && bd.last == last);
+            CHECK(lk.dropped[2] && !lk.fetched[2]);
+            for (int i = 0; i < 5; ++i) CHECK(lk.fetched[i] == (i == first || i == last));
+            if (bd.prefix) CHECK(cudaStreamWaitEvent(nullptr, bd.prefix, 0) == cudaSuccess);
+            for (int i : {first, last}) {
+                if (i == last) CHECK(tier.await_fetch(nullptr, err));
+                if (!lk.dev[i]) continue;
+                CHECK(cudaMemcpy(back.data(), lk.dev[i], blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHECK(!std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + ids[i]) * blob, blob));
+            }
+            tier.release_fetch(nullptr);
+            tier.settle();
+        }
+        // The oldest slot is used twice in one window. A single copy should
+        // evict a more recent single-use slot and return no prefix event.
+        for (int32_t id = 0; id < kSlots; ++id) {
+            core::ExpertTier::Lookup lk{};
+            core::ExpertTier::FetchBoundary bd{};
+            const int start[] = {0, id == 0 ? 2 : 1};
+            tier.begin_token(2);
+            CHECK(tier.lookup(2, &id, 1, lk, err));
+            CHECK(tier.fetch_split(2, lk, bd, start) == 0);
+            CHECK(!bd.prefix && bd.last == -1);
+        }
+        const int32_t ids[] = {8, 9};
+        core::ExpertTier::Lookup lk{};
+        core::ExpertTier::FetchBoundary bd{};
+        tier.begin_token(2);
+        CHECK(tier.lookup(2, ids, 2, lk, err));
+        CHECK(tier.fetch_split(2, lk, bd) == 1);
+        CHECK(!bd.prefix && bd.last == -1);
+        CHECK(tier.await_fetch(nullptr, err));
+        tier.release_fetch(nullptr);
+        tier.settle();
+        CHECK(tier.locate(2, 0).dev && !tier.locate(2, 1).dev && tier.locate(2, 9).dev);
+    }
+    tier_p.reset();
+    cudaFreeHost(host);
+}
+
 }  // namespace
 #include "expert_tier_spill.hpp"
 int main() {
@@ -146,6 +215,7 @@ int main() {
         spec.diag_tier_ram = kExperts;   // RAM can hold all experts. UMA keeps the first kSlots on device.
         spec.diag_tier_vram = kSlots;
         spec.admit_uses = k;
+        if (k == 1) split_fetch_test(spec, data, blob);
         auto tier_p = std::make_unique<core::ExpertTier>(spec); auto& tier = *tier_p;
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
